@@ -1,0 +1,33 @@
+# 平台运行产物
+workspaces/
+*.db
+*.sqlite3
+logs/
+events/
+
+# 环境与密钥
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Node（目标软件前端在各 run 工作区内，这里兜底）
+node_modules/
+frontend/dist/
+
+# IDE 与系统
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
