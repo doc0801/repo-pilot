@@ -1,6 +1,6 @@
 """LangGraph 共享状态定义。
 
-约定：产物落盘，State 只保存路径、摘要、状态与指标；
+约定：产物落盘，State 只保存可序列化的路径、摘要、状态与指标；
 并行分支各自写独立字段，不共享同一 key。
 """
 
@@ -8,16 +8,21 @@ from typing import Any, TypedDict
 
 from repopilot.gates.backend import GateResult
 from repopilot.gates.frontend import FrontendGateResult
-from repopilot.schemas.architecture import ArchitectOutput
-from repopilot.schemas.plan import DevPlan
 
 
 class RepoPilotState(TypedDict, total=False):
     requirement: str
     run_id: str
-    plan: DevPlan | None
-    architecture: ArchitectOutput | None
+    plan: dict[str, Any] | None
+    architecture: dict[str, Any] | None
     contract: dict[str, Any] | None
+
+    auto_approve: bool
+    contract_approved: bool | None
+    delivery_approved: bool | None
+
+    architect_attempts: int
+    architect_error: str | None
 
     # 并行分支各自的结果与门禁，互不覆盖
     frontend_result: str | None
@@ -27,5 +32,6 @@ class RepoPilotState(TypedDict, total=False):
     frontend_attempts: int
     backend_attempts: int
 
-    attempts: int
-    status: str  # running | done | failed
+    attempts: int  # 全局已执行的门禁轮次
+    status: str  # running | done | failed | rejected
+    failure_reason: str | None

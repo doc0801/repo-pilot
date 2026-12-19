@@ -42,8 +42,15 @@ SYSTEM_PROMPT = """你是 RepoPilot 的 Backend Agent，负责根据 Architect �
 class BackendAgent(ToolLoopAgent):
     name = "backend"
 
-    def __init__(self, model, registry: SkillRegistry, logger=None, max_steps: int = 60) -> None:
-        super().__init__(model, registry, logger, max_steps)
+    def __init__(
+        self,
+        model,
+        registry: SkillRegistry,
+        logger=None,
+        max_steps: int = 60,
+        tracker=None,
+    ) -> None:
+        super().__init__(model, registry, logger, max_steps, tracker)
 
     def _build_prompt(
         self,

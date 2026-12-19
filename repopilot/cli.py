@@ -1,25 +1,32 @@
 """RepoPilot CLI 入口。"""
 
 import json
+from pathlib import Path
 
+import click
 import typer
+from langgraph.types import Command
 from rich.console import Console
 from rich.table import Table
 
 from repopilot import __version__
-from repopilot.agents.architect import ArchitectAgent
-from repopilot.agents.backend import BackendAgent
-from repopilot.agents.frontend import FrontendAgent
-from repopilot.agents.manager import ManagerAgent
+from repopilot.budget import BudgetExceededError, TokenTracker
+from repopilot.checkpoint import create_checkpointer
 from repopilot.config import Settings
+from repopilot.eval_runner import load_tasks, render_markdown, run_eval
 from repopilot.events.logger import EventLogger
-from repopilot.gates.backend import BackendGate, GateResult
-from repopilot.gates.frontend import FrontendGate, FrontendGateResult
-from repopilot.graph.main import build_graph
+from repopilot.gates.backend import GateResult
+from repopilot.gates.frontend import FrontendGateResult
 from repopilot.llm import build_chat_model
+from repopilot.runner import (
+    build_runtime,
+    extract_interrupts,
+    interrupt_payload,
+    invoke_with_approvals,
+    summarize_run,
+)
 from repopilot.schemas.architecture import ArchitectOutput
 from repopilot.schemas.plan import DevPlan
-from repopilot.skills import build_default_registry
 from repopilot.workspace.manager import create_run_workspace
 
 app = typer.Typer(
@@ -37,8 +44,11 @@ def version() -> None:
 
 
 @app.command()
-def run(requirement: str = typer.Argument(..., help="自然语言软件需求")) -> None:
-    """执行一次生成流程：需求 → 计划 → 契约 → 前后端并行生成 → 门禁验证。"""
+def run(
+    requirement: str = typer.Argument(..., help="自然语言软件需求"),
+    auto_approve: bool = typer.Option(False, "--auto-approve", help="跳过契约确认与交付确认"),
+) -> None:
+    """执行一次生成流程：需求 → 计划 → 契约 → 前后端并行生成 → 门禁 → 交付。"""
     settings = Settings()
     try:
         model = build_chat_model(settings)
@@ -48,96 +58,285 @@ def run(requirement: str = typer.Argument(..., help="自然语言软件需求"))
 
     workspace = create_run_workspace(settings.workspace_root, requirement)
     logger = EventLogger(workspace / "events.jsonl")
-    logger.emit("cli", "run_start", requirement=requirement, workspace=str(workspace))
+    logger.emit(
+        "cli",
+        "run_start",
+        requirement=requirement,
+        workspace=str(workspace),
+        sandbox=settings.sandbox_mode,
+    )
 
-    registry = build_default_registry(workspace)
-    manager = ManagerAgent(model, logger)
-    architect = ArchitectAgent(model, workspace, logger)
-    frontend = FrontendAgent(model, registry, logger)
-    backend = BackendAgent(model, registry, logger)
-    frontend_gate = FrontendGate(
-        workspace, logger=logger, npm_registry=settings.npm_registry
-    )
-    backend_gate = BackendGate(workspace, logger=logger)
-    graph = build_graph(
-        manager,
-        architect,
-        frontend,
-        backend,
-        frontend_gate,
-        backend_gate,
-        max_attempts=settings.max_node_retries + 1,
-    )
+    checkpointer = create_checkpointer(settings.db_url)
+    graph, tracker = build_runtime(settings, model, workspace, logger, checkpointer)
+    config = {"configurable": {"thread_id": workspace.name}}
+    approve = auto_approve or settings.auto_approve
+    initial_state = {
+        "requirement": requirement,
+        "run_id": workspace.name,
+        "frontend_attempts": 0,
+        "backend_attempts": 0,
+        "attempts": 0,
+        "auto_approve": approve,
+    }
     try:
-        result = graph.invoke(
-            {
-                "requirement": requirement,
-                "run_id": workspace.name,
-                "frontend_attempts": 0,
-                "backend_attempts": 0,
-            }
+        result = invoke_with_approvals(
+            graph, initial_state, config, auto_approve=approve, ask_approval=_ask_approval
         )
+    except BudgetExceededError as exc:
+        _abort_on_budget(workspace, logger, tracker, exc)
+    except (click.Abort, EOFError):
+        _abort_on_prompt(workspace, logger)
     except Exception as exc:  # noqa: BLE001
-        logger.emit("cli", "run_failed", error=str(exc))
-        console.print(f"[red]执行失败:[/] {exc}")
-        if not settings.model_base_url:
-            console.print(
-                "[yellow]提示:[/] REPOPILOT_MODEL_BASE_URL 为空，请求会发往官方 OpenAI 地址；"
-                "使用其他服务商时请填写其 OpenAI 兼容地址"
-            )
+        _abort_on_error(settings, logger, exc)
+
+    summary = summarize_run(settings, workspace, logger, tracker, result)
+    _print_summary(summary, settings)
+
+
+@app.command()
+def resume(
+    run_id: str = typer.Argument(..., help="要恢复的 run_id（workspaces 下的目录名）"),
+    auto_approve: bool = typer.Option(False, "--auto-approve", help="跳过契约确认与交付确认"),
+) -> None:
+    """恢复一个在审批点暂停的运行（需要 SQLite Checkpointer 中的状态）。"""
+    settings = Settings()
+    workspace = Path(settings.workspace_root) / run_id
+    if not workspace.is_dir():
+        console.print(f"[red]工作区不存在:[/] {workspace}")
+        raise typer.Exit(code=1)
+    try:
+        model = build_chat_model(settings)
+    except RuntimeError as exc:
+        console.print(f"[red]{exc}[/]")
         raise typer.Exit(code=1) from None
 
-    plan: DevPlan = result["plan"]
-    plan_path = workspace / "plan.json"
-    plan_path.write_text(plan.model_dump_json(indent=2), encoding="utf-8")
+    logger = EventLogger(workspace / "events.jsonl")
+    checkpointer = create_checkpointer(settings.db_url)
+    graph, tracker = build_runtime(settings, model, workspace, logger, checkpointer)
+    config = {"configurable": {"thread_id": run_id}}
+    snapshot = graph.get_state(config)
+    if not getattr(snapshot, "values", None):
+        console.print(f"[red]未找到可恢复的运行:[/] {run_id}")
+        raise typer.Exit(code=1)
+    pending = extract_interrupts(snapshot)
+    if not pending:
+        console.print("[yellow]该运行没有待审批的暂停[/]")
+        raise typer.Exit(code=1)
 
-    architecture: ArchitectOutput | None = result.get("architecture")
-    fg: FrontendGateResult | None = result.get("frontend_gate")
-    bg: GateResult | None = result.get("backend_gate")
-    status = result.get("status", "failed")
-    attempts = result.get("attempts", 0)
+    approve = auto_approve or settings.auto_approve
+    logger.emit("cli", "run_resume", run_id=run_id)
+    try:
+        result = dict(snapshot.values)
+        while pending:
+            payload = interrupt_payload(pending[0])
+            approved = True if approve else _ask_approval(payload)
+            result = graph.invoke(Command(resume={"approved": approved}), config=config)
+            pending = extract_interrupts(result)
+    except BudgetExceededError as exc:
+        _abort_on_budget(workspace, logger, tracker, exc)
+    except (click.Abort, EOFError):
+        _abort_on_prompt(workspace, logger)
+    except Exception as exc:  # noqa: BLE001
+        _abort_on_error(settings, logger, exc)
 
-    gate_payload = {
-        "passed": status == "done",
-        "status": status,
-        "attempts": attempts,
-        "frontend": None
-        if fg is None
-        else {
-            "passed": fg.passed,
-            "build_ok": fg.build_ok,
-            "api_ok": fg.api_ok,
-            "api_problems": fg.api_problems,
-            "build_output": fg.build_output,
-            "install_output": fg.install_output,
-        },
-        "backend": None
-        if bg is None
-        else {
-            "passed": bg.passed,
-            "pytest_ok": bg.pytest_ok,
-            "contract_ok": bg.contract_ok,
-            "contract_problems": bg.contract_problems,
-            "pytest_output": bg.pytest_output,
-            "openapi_error": bg.openapi_error,
-        },
-    }
+    summary = summarize_run(settings, workspace, logger, tracker, result)
+    _print_summary(summary, settings)
+
+
+@app.command("eval")
+def eval_cmd(
+    task: list[str] | None = typer.Option(  # noqa: B008
+        None, "--task", help="只运行指定任务 id，可重复传入"
+    ),
+    limit: int | None = typer.Option(
+        None, "--limit", help="只运行前 N 条任务"
+    ),
+) -> None:
+    """在固定评测集上运行完整流水线，输出成功率、修复轮数与 Token 统计。"""
+    settings = Settings()
+    try:
+        model = build_chat_model(settings)
+    except RuntimeError as exc:
+        console.print(f"[red]{exc}[/]")
+        raise typer.Exit(code=1) from None
+
+    try:
+        tasks = load_tasks()
+        payload = run_eval(
+            settings,
+            tasks,
+            task_ids=task or None,
+            limit=limit,
+            model=model,
+        )
+    except (ValueError, TypeError) as exc:
+        console.print(f"[red]评测参数错误:[/] {exc}")
+        raise typer.Exit(code=1) from None
+
+    _print_eval(payload, settings)
+    summary = payload["summary"]
+    if summary["success_count"] < summary["total_tasks"]:
+        raise typer.Exit(code=1)
+
+
+def _ask_approval(payload: dict) -> bool:
+    kind = payload.get("type")
+    if kind == "contract_approval":
+        console.print("\n[bold yellow]需要审批：API 契约[/]")
+        console.print(f"需求摘要: {payload.get('summary', '')}")
+        console.print(f"实体: {'、'.join(payload.get('entities', [])) or '无'}")
+        table = Table(title="待确认接口")
+        table.add_column("方法", style="cyan")
+        table.add_column("路径")
+        table.add_column("鉴权")
+        for endpoint in payload.get("endpoints", []):
+            table.add_row(
+                endpoint.get("method", ""),
+                endpoint.get("path", ""),
+                "需要" if endpoint.get("auth_required") else "否",
+            )
+        console.print(table)
+        if payload.get("frontend_pages"):
+            console.print(
+                "前端页面: "
+                + "、".join(
+                    f"{page.get('name')}({page.get('route')})"
+                    for page in payload["frontend_pages"]
+                )
+            )
+        console.print(f"契约文件: {payload.get('contract_path', '')}")
+        return typer.confirm("是否批准该契约并继续开发？", default=True)
+    if kind == "delivery_approval":
+        console.print("\n[bold yellow]需要审批：交付确认[/]")
+        console.print(f"工作区: {payload.get('workspace', '')}")
+        frontend = payload.get("frontend", {})
+        backend = payload.get("backend", {})
+        console.print(
+            f"前端: 构建={'通过' if frontend.get('build_ok') else '未通过'} "
+            f"接口覆盖={'通过' if frontend.get('api_ok') else '未通过'}"
+        )
+        console.print(
+            f"后端: pytest={'通过' if backend.get('pytest_ok') else '未通过'} "
+            f"契约一致性={'通过' if backend.get('contract_ok') else '未通过'}"
+        )
+        console.print(f"尝试轮次: {payload.get('attempts', 0)}")
+        return typer.confirm("是否批准交付？", default=True)
+    return typer.confirm("是否批准继续？", default=True)
+
+
+def _abort_on_budget(workspace: Path, logger: EventLogger, tracker: TokenTracker, exc) -> None:
+    logger.emit("cli", "run_failed", error=str(exc), reason="token_budget_exceeded")
+    console.print(f"[red]执行中止:[/] {exc}")
     (workspace / "gate_result.json").write_text(
-        json.dumps(gate_payload, ensure_ascii=False, indent=2), encoding="utf-8"
+        json.dumps(
+            {
+                "passed": False,
+                "status": "failed",
+                "reason": "token_budget_exceeded",
+                "error": str(exc),
+                "token_usage": tracker.snapshot(),
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
     )
-    logger.emit("cli", "run_done", status=status, attempts=attempts, plan=str(plan_path))
+    raise typer.Exit(code=1) from None
 
-    _print_plan(plan)
+
+def _abort_on_error(settings: Settings, logger: EventLogger, exc: Exception) -> None:
+    logger.emit("cli", "run_failed", error=str(exc))
+    console.print(f"[red]执行失败:[/] {exc}")
+    if not settings.model_base_url:
+        console.print(
+            "[yellow]提示:[/] REPOPILOT_MODEL_BASE_URL 为空，请求会发往官方 OpenAI 地址；"
+            "使用其他服务商时请填写其 OpenAI 兼容地址"
+        )
+    raise typer.Exit(code=1) from None
+
+
+def _abort_on_prompt(workspace: Path, logger: EventLogger) -> None:
+    logger.emit("cli", "run_paused", run_id=workspace.name, reason="approval_aborted")
+    console.print("[yellow]审批已中止，运行状态已保存。[/]")
+    console.print(f"可用以下命令继续：repopilot resume {workspace.name}")
+    raise typer.Exit(code=1) from None
+
+
+def _print_summary(summary: dict, settings: Settings) -> None:
+    plan: DevPlan | None = summary.get("plan")
+    architecture: ArchitectOutput | None = summary.get("architecture")
+    fg: FrontendGateResult | None = summary.get("frontend_gate")
+    bg: GateResult | None = summary.get("backend_gate")
+    token_usage = summary.get("token_usage") or {}
+    estimated_cost = summary.get("estimated_cost")
+    status = summary.get("status", "failed")
+    attempts = summary.get("attempts", 0)
+    workspace = summary.get("workspace")
+    plan_path = summary.get("plan_path")
+
+    if plan is not None:
+        _print_plan(plan)
     if architecture is not None:
         _print_architecture(architecture)
     if fg is not None and bg is not None:
         _print_gates(fg, bg, attempts)
+    token_line = (
+        f"  Token 用量: input={token_usage.get('input_tokens', 0)} "
+        f"output={token_usage.get('output_tokens', 0)} "
+        f"total={token_usage.get('total_tokens', 0)} / 预算={token_usage.get('budget', 0)}"
+        f"（{token_usage.get('calls', 0)} 次调用）"
+    )
+    if estimated_cost is not None:
+        token_line += f" 估算成本={estimated_cost} {settings.price_currency}"
+    console.print(token_line)
     console.print(f"\n工作区: [bold]{workspace}[/]")
     console.print(f"计划文件: [bold]{plan_path}[/]")
 
     if status != "done":
-        console.print("[red]未通过门禁，本次运行失败[/]")
+        if summary.get("failure_reason"):
+            console.print(f"[red]失败原因:[/] {summary['failure_reason']}")
+        if architecture is None and summary.get("architect_error"):
+            console.print(f"[yellow]Architect 错误:[/] {summary['architect_error']}")
+        console.print("[red]本次运行未交付[/]")
         raise typer.Exit(code=1)
+
+
+def _print_eval(payload: dict, settings: Settings) -> None:
+    table = Table(title="评测结果")
+    table.add_column("任务", style="cyan")
+    table.add_column("交付")
+    table.add_column("状态")
+    table.add_column("修复轮数")
+    table.add_column("Token")
+    table.add_column("成本")
+    table.add_column("耗时(s)")
+    for item in payload["tasks"]:
+        tokens = (item.get("token_usage") or {}).get("total_tokens", 0)
+        cost = item.get("estimated_cost")
+        cost_text = "-" if cost is None else f"{cost} {settings.price_currency}"
+        table.add_row(
+            item.get("id", ""),
+            "是" if item.get("delivered") else "否",
+            item.get("status", ""),
+            str(item.get("repair_rounds", 0)),
+            str(tokens),
+            cost_text,
+            str(item.get("duration_seconds", 0)),
+        )
+    console.print(table)
+
+    summary = payload["summary"]
+    console.print(
+        f"[bold green]汇总[/] 成功率={summary['success_count']}/{summary['total_tasks']} "
+        f"({summary['success_rate']:.0%})  平均修复轮数={summary['avg_repair_rounds']}  "
+        f"总 Token={summary['total_tokens']}  平均 Token={summary['avg_tokens']}"
+    )
+    if summary.get("total_estimated_cost") is not None:
+        console.print(
+            f"总估算成本={summary['total_estimated_cost']} {settings.price_currency}"
+        )
+    console.print("\n[bold]README 表格[/]")
+    console.print(render_markdown(payload))
 
 
 def _print_plan(plan: DevPlan) -> None:

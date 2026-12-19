@@ -30,6 +30,16 @@ class Settings(BaseSettings):
 
     # 沙箱：docker | subprocess
     sandbox_mode: str = "docker"
+    # Docker 镜像仓库前缀（国内可设 docker.m.daocloud.io 等镜像源；留空用 Docker Hub）
+    sandbox_image_registry: str = ""
 
     # 前端依赖安装使用的 npm 镜像（留空使用默认 registry）
     npm_registry: str = ""
+
+    # 是否跳过契约确认与交付确认（自动化/评测时设为 true）
+    auto_approve: bool = False
+
+    # 可选成本估算：每百万 token 单价（0 表示不估算）
+    price_input_per_m: float = 0.0
+    price_output_per_m: float = 0.0
+    price_currency: str = "CNY"

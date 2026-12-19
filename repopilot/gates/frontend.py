@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import json
 import re
-import shutil
-import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from repopilot.events.logger import EventLogger
+from repopilot.sandbox import BaseExecutor, SandboxError, SubprocessExecutor
 
 CALL_RE = re.compile(
     r"\.(get|post|put|delete|patch)\s*\(\s*(?:`([^`]*)`|'([^']*)'|\"([^\"]*)\")",
@@ -87,6 +86,7 @@ class FrontendGate:
         workspace: Path,
         *,
         logger: EventLogger | None = None,
+        executor: BaseExecutor | None = None,
         npm_registry: str = "",
         install_timeout: float = 300.0,
         build_timeout: float = 240.0,
@@ -95,6 +95,7 @@ class FrontendGate:
         self.frontend_dir = self.workspace / "frontend"
         self.contract_path = self.workspace / "contract" / "openapi.json"
         self.logger = logger
+        self.executor = executor or SubprocessExecutor()
         self.npm_registry = npm_registry
         self.install_timeout = install_timeout
         self.build_timeout = build_timeout
@@ -110,30 +111,25 @@ class FrontendGate:
             build_output = "缺少 frontend/package.json"
             api_problems = [build_output]
         else:
-            npm = shutil.which("npm")
-            if npm is None:
-                build_output = "未找到 npm，请先安装 Node.js"
-                api_problems = [build_output]
+            install_cmd = ["npm", "install", "--no-audit", "--no-fund", "--prefer-offline"]
+            if self.npm_registry:
+                install_cmd += ["--registry", self.npm_registry]
+            install_ok, install_output = self._run_cmd(
+                install_cmd, self.frontend_dir, self.install_timeout, network=True
+            )
+            if not install_ok:
+                build_output = "npm install 失败"
             else:
-                install_cmd = [npm, "install", "--no-audit", "--no-fund", "--prefer-offline"]
-                if self.npm_registry:
-                    install_cmd += ["--registry", self.npm_registry]
-                install_ok, install_output = self._run_cmd(
-                    install_cmd, self.frontend_dir, self.install_timeout
+                build_ok, build_output = self._run_cmd(
+                    ["npm", "run", "build"], self.frontend_dir, self.build_timeout, network=False
                 )
-                if not install_ok:
-                    build_output = "npm install 失败"
-                else:
-                    build_ok, build_output = self._run_cmd(
-                        [npm, "run", "build"], self.frontend_dir, self.build_timeout
-                    )
-                    if build_ok and not (self.frontend_dir / "dist" / "index.html").is_file():
-                        build_ok = False
-                        build_output += "\n未生成 frontend/dist/index.html"
-                if (self.frontend_dir / "src").is_dir():
-                    api_problems = check_api_coverage(contract, self.frontend_dir / "src")
-                else:
-                    api_problems = ["缺少 frontend/src 目录"]
+                if build_ok and not (self.frontend_dir / "dist" / "index.html").is_file():
+                    build_ok = False
+                    build_output += "\n未生成 frontend/dist/index.html"
+            if (self.frontend_dir / "src").is_dir():
+                api_problems = check_api_coverage(contract, self.frontend_dir / "src")
+            else:
+                api_problems = ["缺少 frontend/src 目录"]
 
         result = FrontendGateResult(
             passed=build_ok and not api_problems,
@@ -151,25 +147,17 @@ class FrontendGate:
                 build_ok=result.build_ok,
                 api_ok=result.api_ok,
                 problems=len(result.api_problems),
+                sandbox=self.executor.mode,
             )
         return result
 
-    @staticmethod
-    def _run_cmd(cmd: list[str], cwd: Path, timeout: float) -> tuple[bool, str]:
+    def _run_cmd(
+        self, cmd: list[str], cwd: Path, timeout: float, *, network: bool
+    ) -> tuple[bool, str]:
         try:
-            proc = subprocess.run(
-                cmd,
-                cwd=cwd,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout,
-                check=False,
+            result = self.executor.run(
+                cmd, cwd, timeout=timeout, network=network, kind="node"
             )
-        except subprocess.TimeoutExpired:
-            return False, f"命令超时（>{timeout:.0f}s）: {' '.join(cmd[:2])}"
-        except OSError as exc:
-            return False, f"命令执行失败: {exc}"
-        output = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
-        return proc.returncode == 0, output
+        except SandboxError as exc:
+            return False, str(exc)
+        return result.returncode == 0, result.output

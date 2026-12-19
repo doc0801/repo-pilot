@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 import json
-import os
-import subprocess
-import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from repopilot.events.logger import EventLogger
 from repopilot.gates.contract import diff_openapi
+from repopilot.sandbox import BaseExecutor, SandboxError, SubprocessExecutor
 
 
 def _tail(text: str, limit: int = 4000) -> str:
@@ -33,12 +31,14 @@ class BackendGate:
         workspace: Path,
         *,
         logger: EventLogger | None = None,
+        executor: BaseExecutor | None = None,
         export_timeout: float = 60.0,
         pytest_timeout: float = 180.0,
     ) -> None:
         self.workspace = Path(workspace).resolve()
         self.contract_path = self.workspace / "contract" / "openapi.json"
         self.logger = logger
+        self.executor = executor or SubprocessExecutor()
         self.export_timeout = export_timeout
         self.pytest_timeout = pytest_timeout
 
@@ -81,14 +81,9 @@ class BackendGate:
                 pytest_ok=result.pytest_ok,
                 contract_ok=result.contract_ok,
                 problems=len(result.contract_problems),
+                sandbox=self.executor.mode,
             )
         return result
-
-    def _env(self, backend_dir: Path) -> dict[str, str]:
-        env = os.environ.copy()
-        env["PYTHONPATH"] = str(backend_dir) + os.pathsep + env.get("PYTHONPATH", "")
-        env["PYTHONUTF8"] = "1"
-        return env
 
     def _export_openapi(self, backend_dir: Path) -> dict:
         out_path = self.workspace / "contract" / "backend-openapi.json"
@@ -98,50 +93,28 @@ class BackendGate:
             "with open(sys.argv[1], 'w', encoding='utf-8') as fh:\n"
             "    json.dump(app.openapi(), fh, ensure_ascii=False, indent=2)\n"
         )
-        try:
-            proc = subprocess.run(
-                [sys.executable, "-c", code, str(out_path)],
-                cwd=backend_dir,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=self.export_timeout,
-                env=self._env(backend_dir),
-                check=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise RuntimeError("导出 OpenAPI 超时") from exc
-        if proc.returncode != 0:
-            detail = _tail((proc.stderr or proc.stdout or "").strip(), 2000)
-            raise RuntimeError(f"导入 app.main 失败: {detail}")
+        result = self.executor.run(
+            ["python", "-c", code, "../contract/backend-openapi.json"],
+            backend_dir,
+            timeout=self.export_timeout,
+            network=False,
+            kind="python",
+        )
+        if result.returncode != 0:
+            raise RuntimeError(f"导入 app.main 失败: {_tail(result.output.strip(), 2000)}")
         return json.loads(out_path.read_text(encoding="utf-8"))
 
     def _run_pytest(self, backend_dir: Path) -> tuple[bool, str]:
         if not (backend_dir / "tests").is_dir():
             return False, "缺少 backend/tests 目录"
         try:
-            proc = subprocess.run(
-                [
-                    sys.executable,
-                    "-m",
-                    "pytest",
-                    "-q",
-                    "--tb=short",
-                    "-p",
-                    "no:cacheprovider",
-                    "tests",
-                ],
-                cwd=backend_dir,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
+            result = self.executor.run(
+                ["python", "-m", "pytest", "-q", "--tb=short", "-p", "no:cacheprovider", "tests"],
+                backend_dir,
                 timeout=self.pytest_timeout,
-                env=self._env(backend_dir),
-                check=False,
+                network=False,
+                kind="python",
             )
-        except subprocess.TimeoutExpired:
-            return False, f"pytest 超时（>{self.pytest_timeout:.0f}s）"
-        output = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
-        return proc.returncode == 0, output
+        except SandboxError as exc:
+            return False, str(exc)
+        return result.returncode == 0, result.output

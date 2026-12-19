@@ -1,0 +1,79 @@
+import pytest
+
+from repopilot.sandbox import (
+    DockerExecutor,
+    SandboxError,
+    SubprocessExecutor,
+    build_executor,
+)
+from repopilot.sandbox.executor import NODE_IMAGE, PY_IMAGE
+
+
+def test_build_executor_modes(tmp_path):
+    assert isinstance(build_executor("subprocess", tmp_path), SubprocessExecutor)
+    assert isinstance(build_executor("docker", tmp_path), DockerExecutor)
+    with pytest.raises(ValueError):
+        build_executor("unknown", tmp_path)
+
+
+def test_subprocess_executor_runs_python(tmp_path):
+    result = SubprocessExecutor().run(
+        ["python", "-c", "print('hello sandbox')"], tmp_path, timeout=30
+    )
+    assert result.returncode == 0
+    assert "hello sandbox" in result.output
+
+
+def test_subprocess_executor_timeout(tmp_path):
+    result = SubprocessExecutor().run(
+        ["python", "-c", "import time; time.sleep(5)"], tmp_path, timeout=1
+    )
+    assert result.timed_out
+    assert result.returncode == 124
+
+
+def test_docker_executor_command_construction(tmp_path):
+    workspace = tmp_path.resolve()
+    backend = workspace / "backend"
+    backend.mkdir()
+    executor = DockerExecutor(workspace, docker_bin="docker")
+
+    cmd = executor._build_command(
+        ["python", "-m", "pytest", "tests"], backend, network=False, kind="python"
+    )
+    assert cmd[0] == "run"
+    assert "--rm" in cmd
+    assert cmd[cmd.index("-v") + 1] == f"{workspace}:/workspace"
+    assert cmd[cmd.index("-w") + 1] == "/workspace/backend"
+    assert cmd[cmd.index("--network") + 1] == "none"
+    assert cmd[-1] == "tests"
+    assert PY_IMAGE in cmd
+
+    node_cmd = executor._build_command(
+        ["npm", "run", "build"], workspace / "frontend", network=False, kind="node"
+    )
+    assert NODE_IMAGE in node_cmd
+    assert "repopilot_node_modules:/workspace/frontend/node_modules" in node_cmd
+    assert "repopilot_npm_cache:/root/.npm" in node_cmd
+    assert node_cmd[node_cmd.index("--network") + 1] == "none"
+
+
+def test_docker_executor_with_registry(tmp_path):
+    workspace = tmp_path.resolve()
+    (workspace / "frontend").mkdir(parents=True)
+    executor = DockerExecutor(workspace, registry="docker.m.daocloud.io/")
+
+    assert executor._dockerfile().startswith("FROM docker.m.daocloud.io/library/python:3.12-slim")
+    node_cmd = executor._build_command(
+        ["npm", "install"], workspace / "frontend", network=True, kind="node"
+    )
+    assert "docker.m.daocloud.io/library/node:20-alpine" in node_cmd
+
+
+def test_docker_executor_rejects_outside_workspace(tmp_path):
+    executor = DockerExecutor(tmp_path / "ws")
+
+    with pytest.raises(SandboxError):
+        executor._build_command(
+            ["python", "-c", "print(1)"], tmp_path, network=False, kind="python"
+        )

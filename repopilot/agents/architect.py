@@ -30,17 +30,21 @@ SYSTEM_PROMPT = """你是 RepoPilot 的 Architect Agent，负责根据 Manager �
 class ArchitectAgent(BaseAgent):
     name = "architect"
 
-    def __init__(self, model, workspace: Path, logger=None) -> None:
-        super().__init__(model, logger)
+    def __init__(self, model, workspace: Path, logger=None, tracker=None) -> None:
+        super().__init__(model, logger, tracker)
         self.workspace = Path(workspace)
 
-    def design(self, plan: DevPlan) -> tuple[ArchitectOutput, dict]:
+    def design(self, plan: DevPlan, feedback: str | None = None) -> tuple[ArchitectOutput, dict]:
         self._emit("design_start")
-        structured = self.model.with_structured_output(ArchitectOutput)
+        structured = self.model.with_structured_output(ArchitectOutput, include_raw=True)
         base_messages = [
             SystemMessage(content=SYSTEM_PROMPT),
             HumanMessage(content=json.dumps(plan.model_dump(), ensure_ascii=False, indent=2)),
         ]
+        if feedback:
+            base_messages.append(
+                HumanMessage(content=f"上次设计未通过校验，请修正以下问题：\n{feedback}")
+            )
 
         problems: list[str] = []
         architecture: ArchitectOutput | None = None
@@ -53,9 +57,25 @@ class ArchitectAgent(BaseAgent):
                         + "\n- ".join(problems)
                     )
                 )
-            candidate = structured.invoke(messages)
+            result = structured.invoke(messages)
+
+            if isinstance(result, dict):
+                self._record_usage(result.get("raw"))
+                if result.get("parsing_error"):
+                    problems = [f"结构化输出解析失败: {result['parsing_error']}"]
+                    self._emit("design_invalid", attempt=attempt + 1, problems=problems)
+                    continue
+                candidate = result.get("parsed")
+            else:
+                candidate = result
+
+            if candidate is None:
+                problems = ["结构化输出为空"]
+                self._emit("design_invalid", attempt=attempt + 1, problems=problems)
+                continue
             if not isinstance(candidate, ArchitectOutput):
                 candidate = ArchitectOutput.model_validate(candidate)
+
             problems = validate_architecture(candidate)
             if not problems:
                 architecture = candidate

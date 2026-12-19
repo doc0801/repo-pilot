@@ -21,10 +21,22 @@ class ManagerAgent(BaseAgent):
 
     def plan(self, requirement: str) -> DevPlan:
         self._emit("plan_start", requirement=requirement)
-        structured = self.model.with_structured_output(DevPlan)
-        plan = structured.invoke([("system", SYSTEM_PROMPT), ("human", requirement)])
+        structured = self.model.with_structured_output(DevPlan, include_raw=True)
+        result = structured.invoke([("system", SYSTEM_PROMPT), ("human", requirement)])
+
+        if isinstance(result, dict):
+            self._record_usage(result.get("raw"))
+            if result.get("parsing_error"):
+                raise ValueError(f"Manager 结构化输出解析失败: {result['parsing_error']}")
+            plan = result.get("parsed")
+        else:
+            plan = result
+
+        if plan is None:
+            raise TypeError("Manager 模型返回为空")
         if not isinstance(plan, DevPlan):
-            raise TypeError(f"模型返回的不是 DevPlan: {type(plan)!r}")
+            plan = DevPlan.model_validate(plan)
+
         self._emit(
             "plan_done",
             modules=[m.name for m in plan.modules],

@@ -1,0 +1,18 @@
+[
+  {
+    "id": "student-management",
+    "requirement": "做一个学生信息管理系统，包含登录、学生增删改查、分页和按姓名搜索"
+  },
+  {
+    "id": "book-management",
+    "requirement": "做一个图书管理系统，包含图书的增删改查、分页和按书名搜索"
+  },
+  {
+    "id": "inventory-management",
+    "requirement": "做一个库存管理系统，包含商品入库、出库记录的增删改查和分页筛选"
+  },
+  {
+    "id": "todo-management",
+    "requirement": "做一个待办事项管理系统，包含待办的增删改查、分页和按标题搜索"
+  }
+]

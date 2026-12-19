@@ -7,12 +7,20 @@ import json
 from langchain_core.messages import ToolMessage
 
 from repopilot.agents.base import BaseAgent
+from repopilot.budget import TokenTracker
 from repopilot.skills.registry import SkillError, SkillRegistry
 
 
 class ToolLoopAgent(BaseAgent):
-    def __init__(self, model, registry: SkillRegistry, logger=None, max_steps: int = 60) -> None:
-        super().__init__(model, logger)
+    def __init__(
+        self,
+        model,
+        registry: SkillRegistry,
+        logger=None,
+        max_steps: int = 60,
+        tracker: TokenTracker | None = None,
+    ) -> None:
+        super().__init__(model, logger, tracker)
         self.registry = registry
         self.max_steps = max_steps
 
@@ -33,6 +41,7 @@ class ToolLoopAgent(BaseAgent):
         bound = self.model.bind_tools(self._tool_schemas())
         for step in range(self.max_steps):
             ai_message = bound.invoke(messages)
+            self._record_usage(ai_message)
             messages.append(ai_message)
             tool_calls = getattr(ai_message, "tool_calls", None) or []
             if not tool_calls:

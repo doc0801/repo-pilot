@@ -83,7 +83,7 @@ class _FakeStructuredModel:
     def __init__(self, result):
         self.result = result
 
-    def with_structured_output(self, schema):
+    def with_structured_output(self, schema, **kwargs):
         return _FakeStructured(self.result)
 
 
@@ -162,6 +162,8 @@ def _invoke(graph, workspace):
             "run_id": workspace.name,
             "frontend_attempts": 0,
             "backend_attempts": 0,
+            "attempts": 0,
+            "auto_approve": True,
         }
     )
 
@@ -223,6 +225,103 @@ def test_fails_after_max_attempts(tmp_path):
     assert result["backend_attempts"] == 1
     assert fg.run_count == 2
     assert bg.run_count == 1
+
+
+class _SequenceStructuredModel:
+    def __init__(self, results):
+        self.results = list(results)
+        self.invocations = 0
+
+    def with_structured_output(self, schema, **kwargs):
+        parent = self
+
+        class _Runner:
+            def invoke(self, messages):
+                index = min(parent.invocations, len(parent.results) - 1)
+                parent.invocations += 1
+                return parent.results[index]
+
+        return _Runner()
+
+
+def _invalid_arch() -> ArchitectOutput:
+    return ArchitectOutput(
+        summary="bad",
+        auth_required=False,
+        entities=[],
+        schemas=[],
+        endpoints=[],
+        frontend_pages=[],
+    )
+
+
+def test_architect_retry_on_invalid_design(tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    Repo.init(workspace)
+    logger = EventLogger(tmp_path / "events.jsonl", echo=False)
+    registry = build_default_registry(workspace)
+    manager = ManagerAgent(_FakeStructuredModel(_plan()), logger)
+    architect_model = _SequenceStructuredModel([_invalid_arch(), _invalid_arch(), _architecture()])
+    architect = ArchitectAgent(architect_model, workspace, logger)
+    frontend = FrontendAgent(_FakeToolModel("frontend/src/api/students.js"), registry, logger)
+    backend = BackendAgent(_FakeToolModel("backend/app/main.py"), registry, logger)
+    fg = _FakeFrontendGate([_frontend_pass()])
+    bg = _FakeBackendGate([_backend_pass()])
+
+    graph = build_graph(manager, architect, frontend, backend, fg, bg, max_attempts=3)
+    result = _invoke(graph, workspace)
+
+    assert result["status"] == "done"
+    assert result["architect_attempts"] == 2
+    assert architect_model.invocations == 3
+
+
+def test_architect_failure_exhausted(tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    Repo.init(workspace)
+    logger = EventLogger(tmp_path / "events.jsonl", echo=False)
+    registry = build_default_registry(workspace)
+    manager = ManagerAgent(_FakeStructuredModel(_plan()), logger)
+    architect = ArchitectAgent(_SequenceStructuredModel([_invalid_arch()]), workspace, logger)
+    frontend = FrontendAgent(_FakeToolModel("frontend/src/api/students.js"), registry, logger)
+    backend = BackendAgent(_FakeToolModel("backend/app/main.py"), registry, logger)
+    fg = _FakeFrontendGate([_frontend_pass()])
+    bg = _FakeBackendGate([_backend_pass()])
+
+    graph = build_graph(
+        manager, architect, frontend, backend, fg, bg, max_attempts=3, max_architect_attempts=2
+    )
+    result = _invoke(graph, workspace)
+
+    assert result["status"] == "failed"
+    assert result["failure_reason"] == "architect_failed"
+    assert result["architect_attempts"] == 2
+    assert fg.run_count == 0
+    assert bg.run_count == 0
+    assert not (workspace / "backend" / "app" / "main.py").exists()
+
+
+def test_global_max_rounds_limit(tmp_path):
+    workspace, _logger, manager, architect, frontend, backend = _build_agents(tmp_path)
+    fg = _FakeFrontendGate(
+        [
+            FrontendGateResult(passed=False, build_ok=False, api_ok=True, build_output="boom"),
+            _frontend_pass(),
+        ]
+    )
+    bg = _FakeBackendGate([_backend_pass()])
+
+    graph = build_graph(
+        manager, architect, frontend, backend, fg, bg, max_attempts=3, max_rounds=1
+    )
+    result = _invoke(graph, workspace)
+
+    assert result["status"] == "failed"
+    assert result["failure_reason"] == "max_rounds_exceeded"
+    assert result["attempts"] == 1
+    assert fg.run_count == 1
 
 
 def test_workspace_names_are_unique(tmp_path):
