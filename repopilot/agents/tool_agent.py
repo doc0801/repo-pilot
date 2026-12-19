@@ -40,6 +40,7 @@ class ToolLoopAgent(BaseAgent):
 
     def _run_tool_loop(self, messages: list) -> str:
         bound = self.model.bind_tools(self._tool_schemas())
+        levels = {spec["name"]: spec["level"] for spec in self.registry.spec()}
         repeat_counts: dict[str, int] = {}
         for step in range(self.max_steps):
             self._check_budget()
@@ -65,7 +66,14 @@ class ToolLoopAgent(BaseAgent):
             for call in tool_calls:
                 name = call["name"]
                 args = call.get("args") or {}
-                self._emit("tool_call", step=step, skill=name, path=args.get("path"))
+                level = levels.get(name, "UNKNOWN")
+                self._emit(
+                    "tool_call",
+                    step=step,
+                    skill=name,
+                    level=level,
+                    path=args.get("path"),
+                )
                 signature = json.dumps(
                     {"name": name, "args": args}, sort_keys=True, ensure_ascii=False, default=str
                 )
@@ -75,8 +83,19 @@ class ToolLoopAgent(BaseAgent):
                         "错误: 检测到重复调用相同工具与参数，请改变策略"
                         "（如使用 read_file 的 start_line/end_line 分段读取，或基于已有信息继续）"
                     )
+                    self._emit(
+                        "tool_result",
+                        step=step,
+                        skill=name,
+                        level=level,
+                        ok=False,
+                        duration_ms=0.0,
+                        chars=len(content),
+                    )
                     messages.append(ToolMessage(content=content, tool_call_id=call["id"]))
                     continue
+                started = time.perf_counter()
+                ok = True
                 try:
                     result = self.registry.invoke(name, **args)
                     content = (
@@ -84,7 +103,18 @@ class ToolLoopAgent(BaseAgent):
                     )
                     content = self.context_builder.truncate_tool_output(content)
                 except SkillError as exc:
+                    ok = False
                     content = f"错误: {exc}"
+                duration_ms = (time.perf_counter() - started) * 1000
+                self._emit(
+                    "tool_result",
+                    step=step,
+                    skill=name,
+                    level=level,
+                    ok=ok,
+                    duration_ms=round(duration_ms, 1),
+                    chars=len(content),
+                )
                 messages.append(ToolMessage(content=content, tool_call_id=call["id"]))
 
         raise RuntimeError(f"{self.name} 工具调用超过 {self.max_steps} 步仍未完成")

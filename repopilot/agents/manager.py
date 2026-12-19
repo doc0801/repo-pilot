@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import time
 
+from langchain_core.messages import HumanMessage
+
 from repopilot.agents.base import BaseAgent
 from repopilot.schemas.plan import DevPlan
 
@@ -25,29 +27,47 @@ class ManagerAgent(BaseAgent):
         self._emit("plan_start", requirement=requirement)
         structured = self.model.with_structured_output(DevPlan, include_raw=True)
         messages = self.context_builder.build_manager_messages(SYSTEM_PROMPT, requirement)
-        self._check_budget()
-        reserved = self._reserve_budget(messages)
-        started = time.perf_counter()
-        try:
-            result = structured.invoke(messages)
-        except Exception:
-            self._release_budget(reserved)
-            raise
-        duration_ms = (time.perf_counter() - started) * 1000
 
-        if isinstance(result, dict):
-            self._record_usage(result.get("raw"), duration_ms=duration_ms, reserved=reserved)
-            if result.get("parsing_error"):
-                raise ValueError(f"Manager 结构化输出解析失败: {result['parsing_error']}")
-            plan = result.get("parsed")
-        else:
-            self._release_budget(reserved)
-            plan = result
+        plan: DevPlan | None = None
+        last_error: Exception | None = None
+        for attempt in range(3):
+            self._check_budget()
+            reserved = self._reserve_budget(messages)
+            started = time.perf_counter()
+            try:
+                result = structured.invoke(messages)
+            except Exception:
+                self._release_budget(reserved)
+                raise
+            duration_ms = (time.perf_counter() - started) * 1000
+
+            try:
+                if isinstance(result, dict):
+                    self._record_usage(result.get("raw"), duration_ms=duration_ms, reserved=reserved)
+                    if result.get("parsing_error"):
+                        raise ValueError(f"Manager 结构化输出解析失败: {result['parsing_error']}")
+                    candidate = result.get("parsed")
+                else:
+                    self._release_budget(reserved)
+                    candidate = result
+                if candidate is None:
+                    raise TypeError("Manager 模型返回为空")
+                if not isinstance(candidate, DevPlan):
+                    candidate = DevPlan.model_validate(candidate)
+                plan = candidate
+                break
+            except (ValueError, TypeError) as exc:
+                last_error = exc
+                self._emit("plan_invalid", attempt=attempt + 1, error=str(exc))
+                messages = list(messages) + [
+                    HumanMessage(
+                        content="上次输出无法解析为符合 schema 的 JSON，请重新输出，"
+                        "仅返回合法 JSON，不要 Markdown 代码块或额外解释。"
+                    )
+                ]
 
         if plan is None:
-            raise TypeError("Manager 模型返回为空")
-        if not isinstance(plan, DevPlan):
-            plan = DevPlan.model_validate(plan)
+            raise ValueError(f"Manager 结构化输出多次失败: {last_error}")
 
         self._emit(
             "plan_done",

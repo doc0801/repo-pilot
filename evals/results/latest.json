@@ -1,5 +1,5 @@
 {
-  "timestamp": "2026-12-20T02:22:29",
+  "timestamp": "2026-12-20T02:53:51",
   "model": "deepseek-flash",
   "sandbox_mode": "docker",
   "tasks": [
@@ -24,38 +24,38 @@
         "contract_ok": true
       },
       "token_usage": {
-        "input_tokens": 390271,
-        "output_tokens": 38791,
-        "total_tokens": 429062,
-        "calls": 29,
+        "input_tokens": 445013,
+        "output_tokens": 43531,
+        "total_tokens": 488544,
+        "calls": 28,
         "budget": 2000000,
         "usage_missing": 0,
         "by_agent": {
           "manager": {
             "input_tokens": 715,
-            "output_tokens": 582,
+            "output_tokens": 1230,
             "calls": 1
           },
           "architect": {
-            "input_tokens": 2588,
-            "output_tokens": 6861,
+            "input_tokens": 2894,
+            "output_tokens": 5600,
             "calls": 1
           },
-          "frontend": {
-            "input_tokens": 87164,
-            "output_tokens": 9419,
-            "calls": 7
-          },
           "backend": {
-            "input_tokens": 299804,
-            "output_tokens": 21929,
-            "calls": 20
+            "input_tokens": 397074,
+            "output_tokens": 29647,
+            "calls": 22
+          },
+          "frontend": {
+            "input_tokens": 44330,
+            "output_tokens": 7054,
+            "calls": 4
           }
         }
       },
       "estimated_cost": null,
-      "workspace": "workspaces\\20261220-022043-做一个学生信息管理系统-包含登录-学生增删改查--c9d1bc",
-      "duration_seconds": 106.33
+      "workspace": "workspaces\\20261220-025137-做一个学生信息管理系统-包含登录-学生增删改查--167b82",
+      "duration_seconds": 134.47
     }
   ],
   "summary": {
@@ -64,9 +64,9 @@
     "success_rate": 1.0,
     "avg_attempts": 2.0,
     "avg_repair_rounds": 1.0,
-    "total_tokens": 429062,
-    "avg_tokens": 429062.0,
+    "total_tokens": 488544,
+    "avg_tokens": 488544.0,
     "total_estimated_cost": null,
-    "total_duration_seconds": 106.33
+    "total_duration_seconds": 134.47
   }
 }

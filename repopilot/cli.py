@@ -29,6 +29,7 @@ from repopilot.runner import (
 from repopilot.schemas.architecture import ArchitectOutput
 from repopilot.schemas.plan import DevPlan
 from repopilot.status import collect_status
+from repopilot.trace import load_trace
 from repopilot.workspace.manager import create_run_workspace
 
 app = typer.Typer(
@@ -260,6 +261,68 @@ def status(run_id: str = typer.Argument(..., help="要查看的 run_id（workspa
         console.print(agent_table)
     if info.get("checkpoint_error"):
         console.print(f"[yellow]checkpoint 读取失败:[/] {info['checkpoint_error']}")
+
+
+@app.command()
+def trace(
+    run_id: str = typer.Argument(..., help="要查看的 run_id（workspaces 下的目录名）"),
+    limit: int = typer.Option(80, "--limit", help="最多显示最近 N 条事件"),
+) -> None:
+    """查看一次运行的链路时间线，以及失败时的定位摘要。"""
+    settings = Settings()
+    workspace = Path(settings.workspace_root) / run_id
+    if not workspace.is_dir():
+        console.print(f"[red]工作区不存在:[/] {workspace}")
+        raise typer.Exit(code=1)
+
+    info = load_trace(workspace, limit=limit)
+    table = Table(title=f"链路时间线: {run_id}（最近 {len(info['entries'])} 条）")
+    table.add_column("时间", style="dim")
+    table.add_column("节点", style="cyan")
+    table.add_column("事件", style="green")
+    table.add_column("摘要")
+    for entry in info["entries"]:
+        timestamp = str(entry.get("timestamp") or "")
+        short_time = timestamp[11:23] if len(timestamp) > 19 else timestamp
+        table.add_row(
+            short_time,
+            str(entry.get("node", "")),
+            str(entry.get("event", "")),
+            str(entry.get("summary", "")),
+        )
+    console.print(table)
+
+    failure = info.get("failure")
+    if failure:
+        console.print("\n[bold red]失败定位摘要[/]")
+        console.print(f"  状态: {failure.get('status')}  原因: {failure.get('failure_reason') or '-'}")
+        for label in ("frontend", "backend"):
+            side = failure.get(label) or {}
+            if not side:
+                continue
+            if label == "frontend":
+                problems = side.get("api_problems") or []
+                console.print(
+                    f"  前端: passed={side.get('passed')} build_ok={side.get('build_ok')} "
+                    f"api_ok={side.get('api_ok')} problems={len(problems)}"
+                )
+                for problem in problems[:5]:
+                    console.print(f"    - {problem}")
+            else:
+                problems = side.get("contract_problems") or []
+                console.print(
+                    f"  后端: passed={side.get('passed')} pytest_ok={side.get('pytest_ok')} "
+                    f"contract_ok={side.get('contract_ok')} problems={len(problems)}"
+                )
+                for problem in problems[:5]:
+                    console.print(f"    - {problem}")
+        logs_dir = workspace / "logs"
+        if logs_dir.is_dir():
+            console.print(f"  日志目录: {logs_dir}")
+    else:
+        status = (info.get("gate") or {}).get("status")
+        if status:
+            console.print(f"\n运行状态: [green]{status}[/]")
 
 
 def _ask_approval(payload: dict) -> dict:

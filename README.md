@@ -74,6 +74,9 @@ repopilot resume <run_id>
 # 查看一次运行的状态、审批等待、Token 用量与门禁摘要
 repopilot status <run_id>
 
+# 查看一次运行的链路时间线（工具调用、门禁、审批、耗时）与失败定位摘要
+repopilot trace <run_id>
+
 # 在固定评测集上运行并输出统计
 repopilot eval --limit 1
 repopilot eval --task book-management
@@ -120,14 +123,14 @@ workspaces/20261220-005609-做一个学生信息管理系统-.../
   "status": "done",
   "attempts": 2,
   "failure_reason": null,
-  "contract_version": "v1-694d509c",
+  "contract_version": "v1-9c247590",
   "contract_approved": true,
   "delivery_approved": true,
   "token_usage": {
-    "input_tokens": 390271,
-    "output_tokens": 38791,
-    "total_tokens": 429062,
-    "calls": 29,
+    "input_tokens": 445013,
+    "output_tokens": 43531,
+    "total_tokens": 488544,
+    "calls": 28,
     "budget": 2000000
   },
   "frontend": {"passed": true, "build_ok": true, "api_ok": true},
@@ -143,9 +146,9 @@ workspaces/20261220-005609-做一个学生信息管理系统-.../
 
 | 任务 | 是否交付 | 修复轮数 | 前端构建 | 接口覆盖 | 后端 pytest | 契约一致 | Token |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| student-management | 是 | 1 | 通过 | 通过 | 通过 | 通过 | 429062 |
+| student-management | 是 | 1 | 通过 | 通过 | 通过 | 通过 | 488544 |
 
-汇总：成功率 1/1（100%），平均修复轮数 1.0，总 Token 429,062。完整结果保存在 `evals/results/latest.json`，运行 `repopilot eval` 可补齐其余任务。
+汇总：成功率 1/1（100%），平均修复轮数 1.0，总 Token 488,544。完整结果保存在 `evals/results/latest.json`，运行 `repopilot eval` 可补齐其余任务。
 
 ## 项目结构
 

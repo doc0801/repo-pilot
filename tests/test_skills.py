@@ -72,6 +72,24 @@ def test_write_prefixes_restrict_writes_but_allow_reads(tmp_path):
     assert registry.invoke("read_file", path="contract/openapi.json") == "{}"
 
 
+def test_symlink_escape_is_blocked(tmp_path):
+    outside = tmp_path.parent / "outside_secret.txt"
+    outside.write_text("secret", encoding="utf-8")
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    link = workspace / "link.txt"
+    try:
+        link.symlink_to(outside)
+    except (OSError, NotImplementedError):
+        pytest.skip("当前环境不支持创建 symlink")
+    registry = build_default_registry(workspace)
+
+    with pytest.raises(SkillError, match="越界"):
+        registry.invoke("read_file", path="link.txt")
+    with pytest.raises(SkillError, match="越界"):
+        registry.invoke("write_file", path="link.txt", content="x")
+
+
 def test_level_requires_approval(tmp_path):
     read_only = build_default_registry(tmp_path, max_level=SkillLevel.READ)
     with pytest.raises(SkillError, match="权限"):

@@ -29,5 +29,6 @@ frontend/dist/
 # IDE 与系统
 .idea/
 .vscode/
+.screenshots/
 .DS_Store
 Thumbs.db

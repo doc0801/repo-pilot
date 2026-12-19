@@ -1,5 +1,6 @@
 # RepoPilot 架构完善实施报告（阶段 1–5）
 
+> 说明：本文档是阶段 1–5 完成时的历史快照，其中 Token 数字为当时真实运行记录；最新优化结果与成本波动说明见 [OPTIMIZATION_REPORT.md](OPTIMIZATION_REPORT.md)。
 > 用途：提交给外部评审（GPT）做最终审查。
 > 基线：M4 已完成（4 个 Agent + 契约/交付审批 + 确定性门禁 + SQLite Checkpointer + Docker 沙箱 + 评测集）。
 > 本次改造严格按《多 Agent 软件开发平台_架构完善与实施任务书》分 5 个阶段落地，未推倒重写主流程。
