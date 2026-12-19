@@ -11,13 +11,14 @@
 - **确定性门禁**：契约 diff、pytest、前端构建、接口调用覆盖全部由工具判定，不依赖 LLM 判断。
 - **失败可回退**：按问题类型路由回对应 Agent，带单侧重试上限、全局轮次上限与 Token 预算熔断。
 - **人工审批**：契约确认与交付确认两处 `interrupt` 暂停，支持 `resume` 跨进程恢复。
-- **Docker 沙箱**：门禁命令在受限容器中执行（CPU/内存/PID 限制、测试阶段禁网），可切换回宿主机 subprocess。
+- **Docker 沙箱**：门禁命令在受限容器中执行（CPU/内存/PID 限制、测试阶段禁网）；subprocess 模式需显式设置 `REPOPILOT_ALLOW_SUBPROCESS=true` 才允许。
 - **过程可追溯**：每次 run 独立工作区 + git 提交，产出 Diff、测试报告、结构化事件日志与 Token 用量。
 - **能力受控**：Skills 分级注册，文件访问限定在工作区内，越界路径直接拒绝；Frontend/Backend 写入目录互相隔离。
 - **产物可校验**：每轮生成输出 manifest（路径/大小/SHA-256），门禁与恢复前校验契约哈希和产物哈希。
 - **结构化反馈**：门禁输出 `GateFeedback`（failure_code、影响文件、复现命令、日志路径），完整日志落盘 `logs/`。
 - **上下文受控**：统一 ContextBuilder 构建 messages，工具输出与文件读取有上限，重试不累积历史对话。
-- **可度量**：内置固定评测集与 `repopilot eval`，输出交付成功率、修复轮数与 Token 统计；Token 用量持久化，支持 `status` 查询。
+- **可度量与可追踪**：内置固定评测集与 `repopilot eval`，输出交付成功率、修复轮数与 Token 统计；Token 用量持久化，支持 `status` 状态查询与 `trace` 链路时间线/失败定位；Skill 调用记录权限级别与耗时审计事件。
+- **幂等与健壮性**：审批事件基于确定性 `approval_id` 去重；Manager/Architect 结构化输出解析失败自动重试；审批恢复前校验 run_id、契约哈希与 manifest 一致性。
 
 ## 工作原理
 
@@ -47,8 +48,8 @@ flowchart TD
 环境要求：
 
 - Python ≥ 3.11
-- Node.js 20+（`REPOPILOT_SANDBOX_MODE=subprocess` 时由宿主机执行前端构建）
-- Docker Desktop（默认 `REPOPILOT_SANDBOX_MODE=docker`；不使用 Docker 时可设为 `subprocess`）
+- Node.js 20+（仅 `subprocess` 模式需要，由宿主机执行前端构建）
+- Docker Desktop（默认 `REPOPILOT_SANDBOX_MODE=docker`；不使用 Docker 时需设置 `REPOPILOT_SANDBOX_MODE=subprocess` 且显式设置 `REPOPILOT_ALLOW_SUBPROCESS=true`）
 
 ```bash
 # 创建虚拟环境并安装（Windows PowerShell 激活：.\.venv\Scripts\Activate.ps1）
@@ -89,7 +90,7 @@ repopilot eval --task book-management
 一次成功运行的工作区结构：
 
 ```text
-workspaces/20261220-005609-做一个学生信息管理系统-.../
+workspaces/<run-id>/
 ├── .gitignore
 ├── run_meta.json             # run_id、原始需求、创建时间
 ├── plan.json                 # Manager 输出的结构化开发计划
@@ -100,8 +101,10 @@ workspaces/20261220-005609-做一个学生信息管理系统-.../
 │   ├── meta.json             # 契约版本与 SHA-256（冻结校验）
 │   └── backend-openapi.json  # 后端实际导出的 OpenAPI（用于 diff）
 ├── manifests/
-│   ├── frontend.json         # 前端产物清单（路径/大小/SHA-256）
-│   └── backend.json          # 后端产物清单
+│   ├── frontend.json         # 前端产物清单 latest（含 run_id/attempt/契约版本）
+│   ├── frontend-attempt-1.json
+│   ├── backend.json
+│   └── backend-attempt-1.json
 ├── logs/                     # 完整门禁日志（pytest / build / contract diff / api coverage）
 ├── backend/
 │   ├── app/                  # FastAPI 应用（main / models / schemas / auth / routers）
@@ -154,15 +157,16 @@ workspaces/20261220-005609-做一个学生信息管理系统-.../
 
 ```text
 repopilot/
-├── cli.py            # run / resume / eval 命令与审批交互
+├── cli.py            # run / resume / eval / status / trace / version 命令与审批交互
 ├── runner.py         # 单次 run 的公共执行逻辑（CLI 与评测共用）
 ├── eval_runner.py    # 评测执行与指标汇总
-├── checkpoint.py     # SQLite Checkpointer 封装
-├── budget.py         # Token 用量统计与预算熔断
+├── checkpoint.py     # SQLite Checkpointer 封装与恢复一致性校验
+├── budget.py         # Token 用量统计、预算预留与熔断
 ├── costs.py          # 可选成本估算
 ├── config.py         # 环境变量配置
 ├── llm.py            # OpenAI 兼容模型接入
 ├── status.py         # 运行状态查询
+├── trace.py          # 链路时间线与失败定位摘要
 ├── graph/            # LangGraph 主图、State、条件边、并行分发、审批节点
 ├── agents/           # manager / architect / frontend / backend / context_builder
 ├── schemas/          # 节点 I/O 模型 + protocol.py（AgentPayload/GateFeedback/ApprovalDecision）
@@ -185,13 +189,15 @@ workspaces/           # 每次 run 的产物目录（已 git 忽略）
 - [x] M2 并行生成：Send 并行 + Frontend Agent + 工作区 git 化
 - [x] M3 闭环：门禁、失败回退、预算熔断、Docker 沙箱、Checkpointer、人工审批
 - [x] M4 可信：评测集、成本统计、文档与演示
+- [x] 架构优化：协议统一、上下文与成本控制、trace/审计、审批幂等、subprocess 安全开关
 
 ## 限制
 
 - 首版仅支持 Vue3 + FastAPI，目标为中小型 CRUD Web 应用。
 - 门禁由确定性检查承担（pytest / 契约 diff / 前端构建 / 接口覆盖），未单独实现 Tester / Reviewer Agent。
 - 不做生产部署、多语言多框架、复杂权限与报表。
-- 生成代码在独立工作区与 Docker 沙箱中执行；审批点仅覆盖契约确认与交付确认。
+- 生成代码在独立工作区与 Docker 沙箱中执行；审批点仅覆盖契约确认与交付确认；subprocess 模式仅建议在可信开发环境显式开启。
+- 评测集共 4 条任务，当前真实评测只完成了 `student-management` 1 条；TaskManager 仅保留设计说明，未实现。
 
 ## License
 

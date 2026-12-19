@@ -5,6 +5,9 @@ workspaces/
 logs/
 events/
 
+# 本地评审/审计文档（不随仓库发布）
+docs/
+
 # 环境与密钥
 .env
 .env.*
