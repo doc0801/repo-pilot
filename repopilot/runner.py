@@ -26,6 +26,15 @@ from repopilot.skills import build_default_registry
 from repopilot.workspace.manager import create_run_workspace
 
 
+def ensure_sandbox_allowed(settings: Settings) -> None:
+    """subprocess 模式会在宿主机执行生成代码，必须显式允许。"""
+    if settings.sandbox_mode.strip().lower() == "subprocess" and not settings.allow_subprocess:
+        raise RuntimeError(
+            "subprocess 模式会在宿主机执行生成代码，必须显式设置 "
+            "REPOPILOT_ALLOW_SUBPROCESS=true 才允许；推荐使用 docker 模式"
+        )
+
+
 def build_runtime(
     settings: Settings,
     model,
@@ -33,15 +42,22 @@ def build_runtime(
     logger: EventLogger,
     checkpointer,
 ):
+    ensure_sandbox_allowed(settings)
     executor = build_executor(
         settings.sandbox_mode, workspace, registry=settings.sandbox_image_registry
     )
-    tracker = TokenTracker(budget=settings.token_budget, logger=logger)
-    registry = build_default_registry(workspace)
+    tracker = TokenTracker(
+        budget=settings.token_budget,
+        logger=logger,
+        usage_path=workspace / "token_usage.json",
+        max_output_tokens=settings.max_output_tokens,
+    )
+    frontend_registry = build_default_registry(workspace, write_prefixes=("frontend",))
+    backend_registry = build_default_registry(workspace, write_prefixes=("backend",))
     manager = ManagerAgent(model, logger, tracker=tracker)
     architect = ArchitectAgent(model, workspace, logger, tracker=tracker)
-    frontend = FrontendAgent(model, registry, logger, tracker=tracker)
-    backend = BackendAgent(model, registry, logger, tracker=tracker)
+    frontend = FrontendAgent(model, frontend_registry, logger, tracker=tracker)
+    backend = BackendAgent(model, backend_registry, logger, tracker=tracker)
     frontend_gate = FrontendGate(
         workspace,
         logger=logger,
@@ -58,6 +74,7 @@ def build_runtime(
         backend_gate,
         max_attempts=settings.max_node_retries + 1,
         max_rounds=settings.max_rounds,
+        max_architect_attempts=settings.max_node_retries + 1,
         checkpointer=checkpointer,
     )
     return graph, tracker
@@ -96,8 +113,8 @@ def invoke_with_approvals(
     pending = extract_interrupts(result)
     while pending:
         payload = interrupt_payload(pending[0])
-        approved = True if auto_approve else ask_approval(payload)
-        result = graph.invoke(Command(resume={"approved": approved}), config=config)
+        decision = {"approved": True} if auto_approve else ask_approval(payload)
+        result = graph.invoke(Command(resume=decision), config=config)
         pending = extract_interrupts(result)
     return result
 
@@ -158,6 +175,10 @@ def summarize_run(
         "failure_reason": result.get("failure_reason"),
         "contract_approved": result.get("contract_approved"),
         "delivery_approved": result.get("delivery_approved"),
+        "contract_approval": result.get("contract_approval"),
+        "delivery_approval": result.get("delivery_approval"),
+        "contract_version": result.get("contract_version"),
+        "contract_hash": result.get("contract_hash"),
         "token_usage": token_usage,
         "estimated_cost": estimated_cost,
         "frontend": frontend_summary,
@@ -186,6 +207,10 @@ def summarize_run(
         "failure_reason": result.get("failure_reason"),
         "contract_approved": result.get("contract_approved"),
         "delivery_approved": result.get("delivery_approved"),
+        "contract_approval": result.get("contract_approval"),
+        "delivery_approval": result.get("delivery_approval"),
+        "contract_version": result.get("contract_version"),
+        "contract_hash": result.get("contract_hash"),
         "architect_error": result.get("architect_error"),
         "frontend_attempts": result.get("frontend_attempts", 0),
         "backend_attempts": result.get("backend_attempts", 0),
@@ -210,7 +235,7 @@ def run_requirement(
     """创建独立工作区并执行一次完整生成流程，返回结果摘要。"""
     root = Path(workspace_root) if workspace_root is not None else settings.workspace_root
     workspace = create_run_workspace(root, requirement)
-    logger = EventLogger(workspace / "events.jsonl")
+    logger = EventLogger(workspace / "events.jsonl", run_id=workspace.name)
     logger.emit(
         "cli",
         "run_start",

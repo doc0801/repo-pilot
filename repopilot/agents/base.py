@@ -1,9 +1,10 @@
-"""Agent 基类：统一持有模型、事件日志与 Token 预算追踪器。"""
+"""Agent 基类：统一持有模型、事件日志、Token 预算追踪器与上下文构建器。"""
 
 from __future__ import annotations
 
 from typing import Any
 
+from repopilot.agents.context_builder import ContextBuilder, estimate_tokens
 from repopilot.budget import TokenTracker, extract_usage
 from repopilot.events.logger import EventLogger
 
@@ -16,17 +17,59 @@ class BaseAgent:
         model: Any,
         logger: EventLogger | None = None,
         tracker: TokenTracker | None = None,
+        context_builder: ContextBuilder | None = None,
     ) -> None:
         self.model = model
         self.logger = logger
         self.tracker = tracker
+        self.context_builder = context_builder or ContextBuilder()
 
     def _emit(self, event: str, **payload: Any) -> None:
         if self.logger is not None:
             self.logger.emit(self.name, event, **payload)
 
-    def _record_usage(self, message: Any) -> None:
-        if self.tracker is None or message is None:
+    def _check_budget(self) -> None:
+        if self.tracker is not None:
+            self.tracker.check_budget()
+
+    @staticmethod
+    def _estimate_messages_tokens(messages: Any) -> int:
+        parts: list[str] = []
+        for message in messages:
+            if isinstance(message, (tuple, list)) and len(message) == 2:
+                parts.append(str(message[1]))
+            else:
+                content = getattr(message, "content", "")
+                parts.append(content if isinstance(content, str) else str(content))
+        return estimate_tokens("\n".join(parts))
+
+    def _reserve_budget(self, messages: Any) -> int:
+        if self.tracker is None:
+            return 0
+        estimate = self._estimate_messages_tokens(messages) + self.tracker.max_output_tokens
+        return self.tracker.reserve(estimate)
+
+    def _release_budget(self, reserved: int) -> None:
+        if self.tracker is not None and reserved:
+            self.tracker.release(reserved)
+
+    def _record_usage(
+        self,
+        message: Any,
+        *,
+        duration_ms: float | None = None,
+        reserved: int = 0,
+    ) -> None:
+        if self.tracker is None:
+            return
+        if message is None:
+            self._release_budget(reserved)
             return
         input_tokens, output_tokens = extract_usage(message)
-        self.tracker.record(self.name, input_tokens, output_tokens)
+        self.tracker.record(
+            self.name,
+            input_tokens,
+            output_tokens,
+            duration_ms=duration_ms,
+            reserved=reserved,
+        )

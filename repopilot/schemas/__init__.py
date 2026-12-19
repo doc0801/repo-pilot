@@ -10,13 +10,25 @@ from repopilot.schemas.architecture import (
     SchemaSpec,
 )
 from repopilot.schemas.plan import DevPlan, ModuleSpec, RequirementSpec
+from repopilot.schemas.protocol import (
+    AgentPayload,
+    ApprovalDecision,
+    ArtifactManifest,
+    ArtifactRef,
+    GateFeedback,
+)
 
 __all__ = [
+    "AgentPayload",
+    "ApprovalDecision",
     "ArchitectOutput",
+    "ArtifactManifest",
+    "ArtifactRef",
     "DevPlan",
     "EndpointSpec",
     "EntitySpec",
     "FieldSpec",
+    "GateFeedback",
     "ModuleSpec",
     "PageSpec",
     "QueryParamSpec",

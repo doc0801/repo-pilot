@@ -85,15 +85,16 @@ def _plan() -> DevPlan:
 def test_manager_records_usage_and_triggers_budget_error():
     raw = AIMessage(
         content="",
-        usage_metadata={"input_tokens": 80, "output_tokens": 40, "total_tokens": 120},
+        usage_metadata={"input_tokens": 1400, "output_tokens": 500, "total_tokens": 1900},
     )
     model = _RawStructuredModel({"raw": raw, "parsed": _plan(), "parsing_error": None})
-    tracker = TokenTracker(budget=100)
+    tracker = TokenTracker(budget=1500)
     agent = ManagerAgent(model, tracker=tracker)
 
     with pytest.raises(BudgetExceededError):
         agent.plan("做一个测试系统")
 
-    assert tracker.input_tokens == 80
-    assert tracker.output_tokens == 40
-    assert tracker.total_tokens == 120
+    assert tracker.input_tokens == 1400
+    assert tracker.output_tokens == 500
+    assert tracker.total_tokens == 1900
+    assert tracker.reserved_tokens == 0

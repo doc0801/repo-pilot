@@ -116,7 +116,7 @@ class _FakeGate:
         self.result = result
         self.run_count = 0
 
-    def run(self):
+    def run(self, **kwargs):
         self.run_count += 1
         return self.result
 
@@ -172,6 +172,8 @@ def test_contract_and_delivery_approval(tmp_path):
     assert pending[0].value["type"] == "contract_approval"
     assert "contract" in pending[0].value["contract_path"]
     assert "openapi.json" in pending[0].value["contract_path"]
+    assert pending[0].value["contract_version"].startswith("v1-")
+    assert len(pending[0].value["contract_hash"]) == 64
     assert not (workspace / "backend" / "app" / "main.py").exists()
 
     result = _resume(graph, config, True)
@@ -186,6 +188,57 @@ def test_contract_and_delivery_approval(tmp_path):
     assert result["status"] == "done"
     assert result["contract_approved"] is True
     assert result["delivery_approved"] is True
+
+
+def test_approval_records_comment_and_reviewer(tmp_path):
+    workspace, graph, config = _build(tmp_path, thread_id="thread-comment")
+
+    graph.invoke(_initial(workspace), config=config)
+    result = graph.invoke(
+        Command(
+            resume={
+                "approved": False,
+                "comment": "缺少学生详情接口",
+                "reviewer": "reviewer-1",
+            }
+        ),
+        config=config,
+    )
+
+    assert result["status"] == "rejected"
+    record = result["contract_approval"]
+    assert record["approved"] is False
+    assert record["comment"] == "缺少学生详情接口"
+    assert record["reviewer"] == "reviewer-1"
+    assert record["decided_at"]
+    assert record["decision_id"]
+
+
+def test_resume_does_not_duplicate_approval_events(tmp_path):
+    workspace, graph, config = _build(tmp_path, thread_id="thread-dedup")
+    events_path = tmp_path / "events.jsonl"
+
+    def count_required(kind: str) -> int:
+        if not events_path.is_file():
+            return 0
+        return sum(
+            1
+            for line in events_path.read_text(encoding="utf-8").splitlines()
+            if '"event": "approval_required"' in line and f'"kind": "{kind}"' in line
+        )
+
+    result = graph.invoke(_initial(workspace), config=config)
+    assert _interrupts(result)[0].value["approval_id"] == f"{workspace.name}:contract"
+    assert count_required("contract") == 1
+
+    result = _resume(graph, config, True)
+    assert _interrupts(result)[0].value["type"] == "delivery_approval"
+    assert count_required("contract") == 1
+    assert count_required("delivery") == 1
+
+    result = _resume(graph, config, True)
+    assert result["status"] == "done"
+    assert count_required("delivery") == 1
 
 
 def test_contract_rejected(tmp_path):

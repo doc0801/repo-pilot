@@ -2,13 +2,10 @@
 
 from __future__ import annotations
 
-import json
-
-from langchain_core.messages import HumanMessage, SystemMessage
-
 from repopilot.agents.tool_agent import ToolLoopAgent
 from repopilot.gates.backend import GateResult
 from repopilot.schemas.architecture import ArchitectOutput
+from repopilot.schemas.protocol import GateFeedback
 from repopilot.skills.registry import SkillRegistry
 
 SYSTEM_PROMPT = """你是 RepoPilot 的 Backend Agent，负责根据 Architect 的架构设计与 OpenAPI 契约，在工作区的 backend/ 目录下生成可运行的 FastAPI 后端代码与 pytest 测试。
@@ -38,6 +35,8 @@ SYSTEM_PROMPT = """你是 RepoPilot 的 Backend Agent，负责根据 Architect �
 9. 完成后用简短文字总结写入了哪些文件。
 """
 
+TASK_INTRO = "请根据下面的架构设计与 OpenAPI 契约，在 backend/ 目录下生成完整的 FastAPI 后端代码与 pytest 测试。"
+
 
 class BackendAgent(ToolLoopAgent):
     name = "backend"
@@ -52,39 +51,25 @@ class BackendAgent(ToolLoopAgent):
     ) -> None:
         super().__init__(model, registry, logger, max_steps, tracker)
 
-    def _build_prompt(
-        self,
-        architecture: ArchitectOutput,
-        contract: dict,
-        feedback: GateResult | None,
-    ) -> str:
-        parts = [
-            "请根据下面的架构设计与 OpenAPI 契约，在 backend/ 目录下生成完整的 FastAPI 后端代码与 pytest 测试。",
-            "架构设计：\n" + json.dumps(architecture.model_dump(), ensure_ascii=False, indent=2),
-            "OpenAPI 契约：\n" + json.dumps(contract, ensure_ascii=False, indent=2),
-        ]
-        if feedback is not None:
-            lines = ["上次生成的代码未通过门禁，请修复以下问题（可读取现有文件，用 write_file 覆盖修复）："]
-            if not feedback.pytest_ok:
-                lines.append("【pytest 未通过】")
-                lines.append(feedback.pytest_output or "（无输出）")
-            if not feedback.contract_ok:
-                lines.append("【契约一致性未通过】")
-                lines.extend(f"- {problem}" for problem in feedback.contract_problems)
-            parts.append("\n".join(lines))
-        return "\n\n".join(parts)
-
     def generate(
         self,
         architecture: ArchitectOutput,
         contract: dict,
-        feedback: GateResult | None = None,
+        feedback: GateFeedback | GateResult | None = None,
     ) -> str:
         self._emit("generate_start", retry=feedback is not None)
-        messages = [
-            SystemMessage(content=SYSTEM_PROMPT),
-            HumanMessage(content=self._build_prompt(architecture, contract, feedback)),
-        ]
+        feedback_text = (
+            self.context_builder.format_backend_feedback(feedback)
+            if feedback is not None
+            else None
+        )
+        messages = self.context_builder.build_worker_messages(
+            SYSTEM_PROMPT,
+            TASK_INTRO,
+            architecture,
+            contract,
+            feedback_text=feedback_text,
+        )
         summary = self._run_tool_loop(messages)
         self._emit("generate_done", summary=summary[:200])
         return summary

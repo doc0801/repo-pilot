@@ -7,6 +7,10 @@ M3：START → manager → architect（校验失败可回退重试）→ approve
 
 from __future__ import annotations
 
+import hashlib
+import json
+from datetime import UTC, datetime
+
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Send, interrupt
 
@@ -19,7 +23,9 @@ from repopilot.gates.frontend import FrontendGate
 from repopilot.graph.state import RepoPilotState
 from repopilot.schemas.architecture import ArchitectOutput
 from repopilot.schemas.plan import DevPlan
+from repopilot.schemas.protocol import AgentPayload, ApprovalDecision, ArtifactRef, GateFeedback
 from repopilot.workspace.git import commit_all
+from repopilot.workspace.manifest import build_manifest
 
 
 def build_graph(
@@ -47,10 +53,83 @@ def build_graph(
         if sha:
             _emit("git", "commit", sha=sha, message=message)
 
-    def _approval_decision(raw) -> bool:
-        if isinstance(raw, dict):
-            return bool(raw.get("approved"))
-        return bool(raw)
+    def _normalize_decision(raw, approval_id: str = "") -> ApprovalDecision:
+        if isinstance(raw, ApprovalDecision):
+            decision = raw
+        elif isinstance(raw, dict):
+            decision = ApprovalDecision(
+                approved=bool(raw.get("approved")),
+                comment=str(raw.get("comment") or ""),
+                reviewer=str(raw.get("reviewer") or "cli-user"),
+            )
+        else:
+            decision = ApprovalDecision(approved=bool(raw))
+        if approval_id and not decision.approval_id:
+            decision.approval_id = approval_id
+        return decision
+
+    def _emit_unique(event: str, *, dedup_key: str, **payload) -> None:
+        if logger is not None:
+            logger.emit_unique("approval", event, dedup_key=dedup_key, **payload)
+
+    def _validate_worker_envelope(envelope: AgentPayload, expected_target: str) -> None:
+        if envelope.schema_version != 1:
+            raise ValueError(f"不支持的协议版本: {envelope.schema_version}")
+        if envelope.target_agent != expected_target:
+            raise ValueError(
+                f"AgentPayload 目标不匹配: 期望 {expected_target}，实际 {envelope.target_agent}"
+            )
+        if envelope.task_id != f"{expected_target}.generate":
+            raise ValueError(f"AgentPayload task_id 不匹配: {envelope.task_id}")
+        if not envelope.run_id:
+            raise ValueError("AgentPayload 缺少 run_id")
+        if envelope.attempt < 1:
+            raise ValueError(f"AgentPayload attempt 非法: {envelope.attempt}")
+        if not envelope.artifact_refs:
+            raise ValueError("AgentPayload 缺少 artifact_refs")
+        contract_hash = envelope.payload.get("contract_hash")
+        if contract_hash and envelope.artifact_refs[0].sha256 != contract_hash:
+            raise ValueError("AgentPayload 契约引用与 payload 哈希不一致")
+
+    def _contract_ref(state: RepoPilotState) -> ArtifactRef:
+        contract_path = workspace / "contract" / "openapi.json"
+        size = contract_path.stat().st_size if contract_path.is_file() else 0
+        return ArtifactRef(
+            path="contract/openapi.json",
+            sha256=state.get("contract_hash") or "",
+            size_bytes=size,
+            producer="architect",
+            version=state.get("contract_version") or "",
+        )
+
+    def _worker_payload(
+        state: RepoPilotState,
+        target: str,
+        attempt: int,
+        feedback=None,
+    ) -> dict:
+        payload_data = {
+            "contract": state["contract"],
+            "architecture": state["architecture"],
+            "plan": state["plan"],
+            "contract_version": state.get("contract_version"),
+            "contract_hash": state.get("contract_hash"),
+        }
+        if feedback is not None:
+            feedback_obj = feedback.feedback if hasattr(feedback, "feedback") else feedback
+            if isinstance(feedback_obj, GateFeedback):
+                payload_data["feedback"] = feedback_obj.model_dump()
+        envelope = AgentPayload(
+            run_id=state.get("run_id", ""),
+            task_id=f"{target}.generate",
+            source_agent="architect",
+            target_agent=target,
+            payload_type="generation_request",
+            payload=payload_data,
+            artifact_refs=[_contract_ref(state)],
+            attempt=attempt,
+        )
+        return envelope.model_dump()
 
     def manager_node(state: RepoPilotState) -> dict:
         plan = manager.plan(state["requirement"])
@@ -71,10 +150,24 @@ def build_graph(
                 update["failure_reason"] = "architect_failed"
             return update
 
+        contract_path = workspace / "contract" / "openapi.json"
+        contract_hash = hashlib.sha256(contract_path.read_bytes()).hexdigest()
+        contract_version = f"v1-{contract_hash[:8]}"
+        meta = {
+            "version": contract_version,
+            "sha256": contract_hash,
+            "created_at": datetime.now(UTC).isoformat(timespec="seconds"),
+        }
+        (workspace / "contract" / "meta.json").write_text(
+            json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+
         _commit(f"contract: {len(architecture.endpoints)} endpoints")
         return {
             "architecture": architecture.model_dump(),
             "contract": contract,
+            "contract_version": contract_version,
+            "contract_hash": contract_hash,
             "architect_attempts": attempts,
             "architect_error": None,
         }
@@ -87,13 +180,26 @@ def build_graph(
         return "approve"
 
     def approve_contract_node(state: RepoPilotState) -> dict:
+        approval_id = f"{state.get('run_id', '')}:contract"
         if state.get("auto_approve"):
-            _emit("approval", "approval_skipped", kind="contract")
-            return {"contract_approved": True}
+            decision = ApprovalDecision(
+                approved=True, reviewer="auto-approve", approval_id=approval_id
+            )
+            _emit_unique(
+                "approval_skipped",
+                dedup_key=f"{approval_id}:skipped",
+                kind="contract",
+                decision_id=decision.decision_id,
+            )
+            return {
+                "contract_approved": True,
+                "contract_approval": decision.model_dump(),
+            }
 
         architecture = ArchitectOutput.model_validate(state["architecture"])
         payload = {
             "type": "contract_approval",
+            "approval_id": approval_id,
             "run_id": state.get("run_id", ""),
             "summary": architecture.summary,
             "entities": [entity.name for entity in architecture.entities],
@@ -109,80 +215,136 @@ def build_graph(
                 {"name": page.name, "route": page.route} for page in architecture.frontend_pages
             ],
             "contract_path": str(workspace / "contract" / "openapi.json"),
+            "contract_version": state.get("contract_version"),
+            "contract_hash": state.get("contract_hash"),
         }
-        _emit(
-            "approval",
+        _emit_unique(
             "approval_required",
+            dedup_key=f"{approval_id}:required",
             kind="contract",
+            approval_id=approval_id,
             endpoints=len(payload["endpoints"]),
+            contract_version=state.get("contract_version"),
         )
         raw = interrupt(payload)
-        approved = _approval_decision(raw)
-        _emit("approval", "approval_decided", kind="contract", approved=approved)
-        if approved:
-            return {"contract_approved": True}
-        return {
-            "contract_approved": False,
-            "status": "rejected",
-            "failure_reason": "contract_rejected",
+        decision = _normalize_decision(raw, approval_id)
+        _emit_unique(
+            "approval_decided",
+            dedup_key=f"{approval_id}:decided",
+            kind="contract",
+            approval_id=approval_id,
+            approved=decision.approved,
+            reviewer=decision.reviewer,
+            decision_id=decision.decision_id,
+            comment=decision.comment,
+        )
+        update = {
+            "contract_approved": decision.approved,
+            "contract_approval": decision.model_dump(),
         }
+        if not decision.approved:
+            update["status"] = "rejected"
+            update["failure_reason"] = "contract_rejected"
+        return update
 
     def after_contract_approval(state: RepoPilotState):
         if not state.get("contract_approved"):
             return "rejected"
-        payload = {
-            "contract": state["contract"],
-            "architecture": state["architecture"],
-            "plan": state["plan"],
-            "attempt": 1,
-        }
-        return [Send("frontend", payload), Send("backend", payload)]
+        return [
+            Send("frontend", _worker_payload(state, "frontend", 1)),
+            Send("backend", _worker_payload(state, "backend", 1)),
+        ]
+
+    def _feedback_from_payload(data: dict):
+        feedback_data = data.get("feedback")
+        if not feedback_data:
+            return None
+        return GateFeedback.model_validate(feedback_data)
 
     def frontend_node(payload: dict) -> dict:
+        envelope = AgentPayload.model_validate(payload)
+        _validate_worker_envelope(envelope, "frontend")
+        data = envelope.payload
         summary = frontend.generate(
-            ArchitectOutput.model_validate(payload["architecture"]),
-            payload["contract"],
-            feedback=payload.get("feedback"),
+            ArchitectOutput.model_validate(data["architecture"]),
+            data["contract"],
+            feedback=_feedback_from_payload(data),
+        )
+        manifest = build_manifest(
+            workspace,
+            "frontend",
+            "frontend",
+            run_id=envelope.run_id,
+            attempt=envelope.attempt,
+            contract_version=str(data.get("contract_version") or ""),
         )
         return {
             "frontend_result": summary,
-            "frontend_attempts": payload.get("attempt", 1),
+            "frontend_attempts": envelope.attempt,
+            "frontend_manifest": manifest,
         }
 
     def backend_node(payload: dict) -> dict:
+        envelope = AgentPayload.model_validate(payload)
+        _validate_worker_envelope(envelope, "backend")
+        data = envelope.payload
         summary = backend.generate(
-            ArchitectOutput.model_validate(payload["architecture"]),
-            payload["contract"],
-            feedback=payload.get("feedback"),
+            ArchitectOutput.model_validate(data["architecture"]),
+            data["contract"],
+            feedback=_feedback_from_payload(data),
+        )
+        manifest = build_manifest(
+            workspace,
+            "backend",
+            "backend",
+            run_id=envelope.run_id,
+            attempt=envelope.attempt,
+            contract_version=str(data.get("contract_version") or ""),
         )
         return {
             "backend_result": summary,
-            "backend_attempts": payload.get("attempt", 1),
+            "backend_attempts": envelope.attempt,
+            "backend_manifest": manifest,
         }
 
     def gate_node(state: RepoPilotState) -> dict:
+        f_attempts = state.get("frontend_attempts", 0)
+        b_attempts = state.get("backend_attempts", 0)
         previous_frontend = state.get("frontend_gate")
         if previous_frontend is not None and previous_frontend.passed:
             fg = previous_frontend
         else:
-            fg = frontend_gate.run()
+            fg = frontend_gate.run(
+                attempt=f_attempts,
+                expected_contract_hash=state.get("contract_hash"),
+                manifest_path=state.get("frontend_manifest"),
+            )
 
         previous_backend = state.get("backend_gate")
         if previous_backend is not None and previous_backend.passed:
             bg = previous_backend
         else:
-            bg = backend_gate.run()
+            bg = backend_gate.run(
+                attempt=b_attempts,
+                expected_contract_hash=state.get("contract_hash"),
+                manifest_path=state.get("backend_manifest"),
+            )
 
-        f_attempts = state.get("frontend_attempts", 0)
-        b_attempts = state.get("backend_attempts", 0)
         rounds = state.get("attempts", 0) + 1
-
         frontend_exhausted = not fg.passed and f_attempts >= max_attempts
         backend_exhausted = not bg.passed and b_attempts >= max_attempts
         rounds_exhausted = rounds >= max_rounds
+        contract_mismatch = any(
+            gate_result is not None
+            and getattr(gate_result, "feedback", None) is not None
+            and gate_result.feedback.failure_code == "CONTRACT_VERSION_MISMATCH"
+            for gate_result in (fg, bg)
+        )
 
         reason: str | None = None
-        if fg.passed and bg.passed:
+        if contract_mismatch:
+            status, reason = "failed", "contract_version_mismatch"
+        elif fg.passed and bg.passed:
             status = "done"
         elif frontend_exhausted and backend_exhausted:
             status, reason = "failed", "frontend_and_backend_attempts_exhausted"
@@ -212,47 +374,58 @@ def build_graph(
         if state["status"] == "failed":
             return "failed"
 
-        payload = {
-            "contract": state["contract"],
-            "architecture": state["architecture"],
-            "plan": state["plan"],
-        }
         sends = []
         if not state["frontend_gate"].passed:
             sends.append(
                 Send(
                     "frontend",
-                    {
-                        **payload,
-                        "attempt": state["frontend_attempts"] + 1,
-                        "feedback": state["frontend_gate"],
-                    },
+                    _worker_payload(
+                        state,
+                        "frontend",
+                        state["frontend_attempts"] + 1,
+                        feedback=state["frontend_gate"],
+                    ),
                 )
             )
         if not state["backend_gate"].passed:
             sends.append(
                 Send(
                     "backend",
-                    {
-                        **payload,
-                        "attempt": state["backend_attempts"] + 1,
-                        "feedback": state["backend_gate"],
-                    },
+                    _worker_payload(
+                        state,
+                        "backend",
+                        state["backend_attempts"] + 1,
+                        feedback=state["backend_gate"],
+                    ),
                 )
             )
         return sends
 
     def approve_delivery_node(state: RepoPilotState) -> dict:
+        approval_id = f"{state.get('run_id', '')}:delivery"
         if state.get("auto_approve"):
-            _emit("approval", "approval_skipped", kind="delivery")
-            return {"delivery_approved": True}
+            decision = ApprovalDecision(
+                approved=True, reviewer="auto-approve", approval_id=approval_id
+            )
+            _emit_unique(
+                "approval_skipped",
+                dedup_key=f"{approval_id}:skipped",
+                kind="delivery",
+                decision_id=decision.decision_id,
+            )
+            return {
+                "delivery_approved": True,
+                "delivery_approval": decision.model_dump(),
+            }
 
         fg = state["frontend_gate"]
         bg = state["backend_gate"]
         payload = {
             "type": "delivery_approval",
+            "approval_id": approval_id,
             "run_id": state.get("run_id", ""),
             "workspace": str(workspace),
+            "contract_version": state.get("contract_version"),
             "frontend": {
                 "passed": fg.passed,
                 "build_ok": fg.build_ok,
@@ -265,22 +438,34 @@ def build_graph(
             },
             "attempts": state.get("attempts", 0),
         }
-        _emit(
-            "approval",
+        _emit_unique(
             "approval_required",
+            dedup_key=f"{approval_id}:required",
             kind="delivery",
+            approval_id=approval_id,
             attempts=payload["attempts"],
+            contract_version=state.get("contract_version"),
         )
         raw = interrupt(payload)
-        approved = _approval_decision(raw)
-        _emit("approval", "approval_decided", kind="delivery", approved=approved)
-        if approved:
-            return {"delivery_approved": True}
-        return {
-            "delivery_approved": False,
-            "status": "rejected",
-            "failure_reason": "delivery_rejected",
+        decision = _normalize_decision(raw, approval_id)
+        _emit_unique(
+            "approval_decided",
+            dedup_key=f"{approval_id}:decided",
+            kind="delivery",
+            approval_id=approval_id,
+            approved=decision.approved,
+            reviewer=decision.reviewer,
+            decision_id=decision.decision_id,
+            comment=decision.comment,
+        )
+        update = {
+            "delivery_approved": decision.approved,
+            "delivery_approval": decision.model_dump(),
         }
+        if not decision.approved:
+            update["status"] = "rejected"
+            update["failure_reason"] = "delivery_rejected"
+        return update
 
     builder = StateGraph(RepoPilotState)
     builder.add_node("manager", manager_node)

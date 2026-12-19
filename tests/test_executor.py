@@ -24,6 +24,18 @@ def test_subprocess_executor_runs_python(tmp_path):
     assert "hello sandbox" in result.output
 
 
+def test_subprocess_executor_sanitizes_repopilot_env(monkeypatch, tmp_path):
+    monkeypatch.setenv("REPOPILOT_MODEL_API_KEY", "secret-key")
+    monkeypatch.setenv("REPOPILOT_SANDBOX_MODE", "docker")
+    monkeypatch.setenv("NORMAL_VAR", "keep-me")
+
+    env = SubprocessExecutor._build_env(tmp_path)
+
+    assert all(not key.upper().startswith("REPOPILOT_") for key in env)
+    assert env["NORMAL_VAR"] == "keep-me"
+    assert env["PYTHONPATH"].startswith(str(tmp_path))
+
+
 def test_subprocess_executor_timeout(tmp_path):
     result = SubprocessExecutor().run(
         ["python", "-c", "import time; time.sleep(5)"], tmp_path, timeout=1

@@ -49,6 +49,18 @@ class SubprocessExecutor(BaseExecutor):
 
     mode = "subprocess"
 
+    @staticmethod
+    def _build_env(cwd: Path) -> dict[str, str]:
+        """构造子进程环境：移除所有 REPOPILOT_* 变量，避免模型密钥等泄露给生成代码。"""
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if not key.upper().startswith("REPOPILOT_")
+        }
+        env["PYTHONPATH"] = str(cwd) + os.pathsep + env.get("PYTHONPATH", "")
+        env["PYTHONUTF8"] = "1"
+        return env
+
     def run(
         self,
         cmd: list[str],
@@ -67,9 +79,7 @@ class SubprocessExecutor(BaseExecutor):
                 return ExecResult(127, "未找到 npm，请先安装 Node.js")
             argv[0] = npm
 
-        env = os.environ.copy()
-        env["PYTHONPATH"] = str(cwd) + os.pathsep + env.get("PYTHONPATH", "")
-        env["PYTHONUTF8"] = "1"
+        env = self._build_env(cwd)
         try:
             proc = subprocess.run(
                 argv,

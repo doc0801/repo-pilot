@@ -39,6 +39,12 @@ class Settings(BaseSettings):
     # 是否跳过契约确认与交付确认（自动化/评测时设为 true）
     auto_approve: bool = False
 
+    # subprocess 模式会在宿主机执行生成代码，必须显式允许
+    allow_subprocess: bool = False
+
+    # 单次模型调用预留的最大输出 token（用于预算预留）
+    max_output_tokens: int = 4096
+
     # 可选成本估算：每百万 token 单价（0 表示不估算）
     price_input_per_m: float = 0.0
     price_output_per_m: float = 0.0

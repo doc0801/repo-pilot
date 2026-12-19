@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
-
-from langchain_core.messages import HumanMessage, SystemMessage
 
 from repopilot.agents.base import BaseAgent
 from repopilot.gates.contract import compile_openapi, validate_architecture
@@ -37,36 +36,35 @@ class ArchitectAgent(BaseAgent):
     def design(self, plan: DevPlan, feedback: str | None = None) -> tuple[ArchitectOutput, dict]:
         self._emit("design_start")
         structured = self.model.with_structured_output(ArchitectOutput, include_raw=True)
-        base_messages = [
-            SystemMessage(content=SYSTEM_PROMPT),
-            HumanMessage(content=json.dumps(plan.model_dump(), ensure_ascii=False, indent=2)),
-        ]
-        if feedback:
-            base_messages.append(
-                HumanMessage(content=f"上次设计未通过校验，请修正以下问题：\n{feedback}")
-            )
+        base_messages = self.context_builder.build_architect_messages(
+            SYSTEM_PROMPT, plan, feedback=feedback
+        )
 
         problems: list[str] = []
         architecture: ArchitectOutput | None = None
         for attempt in range(2):
             messages = list(base_messages)
             if problems:
-                messages.append(
-                    HumanMessage(
-                        content="上次设计存在以下问题，请修正后重新输出完整设计：\n- "
-                        + "\n- ".join(problems)
-                    )
-                )
-            result = structured.invoke(messages)
+                messages.append(self.context_builder.build_validation_feedback(problems))
+            self._check_budget()
+            reserved = self._reserve_budget(messages)
+            started = time.perf_counter()
+            try:
+                result = structured.invoke(messages)
+            except Exception:
+                self._release_budget(reserved)
+                raise
+            duration_ms = (time.perf_counter() - started) * 1000
 
             if isinstance(result, dict):
-                self._record_usage(result.get("raw"))
+                self._record_usage(result.get("raw"), duration_ms=duration_ms, reserved=reserved)
                 if result.get("parsing_error"):
                     problems = [f"结构化输出解析失败: {result['parsing_error']}"]
                     self._emit("design_invalid", attempt=attempt + 1, problems=problems)
                     continue
                 candidate = result.get("parsed")
             else:
+                self._release_budget(reserved)
                 candidate = result
 
             if candidate is None:

@@ -159,3 +159,34 @@ repo-pilot/
 | 目标软件 | Vue3 + Vite + Element Plus、FastAPI、SQLAlchemy、MySQL、JWT |
 | 测试与检查 | Pytest、httpx、ruff、eslint、npm build |
 | 隔离与交付 | Docker、Docker Compose、GitPython |
+
+## 14. 架构增强（M4 之后落地）
+
+在保留主流程的前提下，补齐了通信协议、上下文、产物一致性与可观测性：
+
+### 14.1 通信协议
+
+- `schemas/protocol.py` 定义 `AgentPayload`、`GateFeedback`、`ApprovalDecision`、`ArtifactRef`、`ArtifactManifest`
+- `Send` 的 payload 使用 `AgentPayload` 封装（`run_id`、`task_id`、`source_agent`、`target_agent`、`payload_type`、`payload`、`artifact_refs`、`attempt`）；`feedback` 作为独立键保留门禁对象
+- 审批结果统一为 `ApprovalDecision`（`approved`、`comment`、`reviewer`、`decided_at`、`decision_id`），写入 State 与事件日志
+
+### 14.2 上下文管理
+
+- `agents/context_builder.py` 统一构建 Manager/Architect/Worker messages，负责契约 JSON 大小控制与重试反馈格式化
+- 工具输出截断到 8000 字符；`read_file` 支持 `start_line/end_line` 与 20000 字符上限；`write_file` 上限 200000 字符
+- Frontend / Backend 各自使用带 `write_prefixes` 的 Skills Registry：只能写 `frontend/` 或 `backend/`，读取仍可访问整个工作区
+
+### 14.3 产物一致性与结构化门禁
+
+- `workspace/manifest.py` 生成 `manifests/<producer>.json`（路径、大小、SHA-256），Gate 与恢复前校验
+- Architect 写入 `contract/meta.json`，State 保存 `contract_version/contract_hash`；Gate 重算哈希，不一致直接 `contract_version_mismatch` 失败
+- 门禁输出 `GateFeedback`：`failure_code`、`summary`、`affected_files`、`failed_checks`、`reproduction`、`log_ref`、`contract_version`、`attempt`
+- 完整日志写入 `workspace/logs/`（pytest、build、contract diff、api coverage），Agent 重试反馈只注入摘要与日志引用
+
+### 14.4 恢复、预算与可观测性
+
+- `run_id` 带 6 位随机后缀并写入 `run_meta.json`；`thread_id = run_id`
+- `resume` 前执行 `validate_resume`：校验 run_id、契约哈希、前后端 manifest 哈希
+- `TokenTracker` 持久化到 `workspace/token_usage.json`，支持 resume 续算、`by_agent` 拆分、调用前 `check_budget()`、`usage_missing` 标记
+- 事件日志增加 `event_id`、`timestamp`、`run_id`、`duration_ms`；CLI 新增 `repopilot status <run_id>`
+- `SubprocessExecutor` 构造子进程环境时移除全部 `REPOPILOT_*` 变量，避免模型密钥泄露给生成代码

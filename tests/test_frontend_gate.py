@@ -70,6 +70,35 @@ def test_check_api_coverage_reports_missing_and_extra(tmp_path):
     assert any("契约外接口调用: GET /api/users" in p for p in problems)
 
 
+def test_frontend_gate_reports_contract_hash_mismatch(tmp_path):
+    contract_dir = tmp_path / "contract"
+    contract_dir.mkdir()
+    (contract_dir / "openapi.json").write_text(
+        json.dumps(CONTRACT, ensure_ascii=False), encoding="utf-8"
+    )
+
+    result = FrontendGate(tmp_path).run(expected_contract_hash="0" * 64)
+
+    assert not result.passed
+    assert result.feedback is not None
+    assert result.feedback.failure_code == "CONTRACT_VERSION_MISMATCH"
+
+
+def test_frontend_gate_reports_missing_manifest(tmp_path):
+    contract_dir = tmp_path / "contract"
+    contract_dir.mkdir()
+    (contract_dir / "openapi.json").write_text(
+        json.dumps(CONTRACT, ensure_ascii=False), encoding="utf-8"
+    )
+
+    result = FrontendGate(tmp_path).run(manifest_path="manifests/frontend.json")
+
+    assert not result.passed
+    assert result.feedback is not None
+    assert result.feedback.failure_code == "MISSING_ARTIFACT"
+    assert any("manifest" in problem for problem in result.api_problems)
+
+
 def test_frontend_gate_fails_without_package_json(tmp_path):
     contract_dir = tmp_path / "contract"
     contract_dir.mkdir()

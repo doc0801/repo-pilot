@@ -16,10 +16,14 @@ class RepoPilotState(TypedDict, total=False):
     plan: dict[str, Any] | None
     architecture: dict[str, Any] | None
     contract: dict[str, Any] | None
+    contract_version: str | None
+    contract_hash: str | None
 
     auto_approve: bool
     contract_approved: bool | None
     delivery_approved: bool | None
+    contract_approval: dict[str, Any] | None
+    delivery_approval: dict[str, Any] | None
 
     architect_attempts: int
     architect_error: str | None
@@ -31,7 +35,10 @@ class RepoPilotState(TypedDict, total=False):
     backend_gate: GateResult | None
     frontend_attempts: int
     backend_attempts: int
+    frontend_manifest: str | None
+    backend_manifest: str | None
 
     attempts: int  # 全局已执行的门禁轮次
+    token_usage: dict[str, Any] | None
     status: str  # running | done | failed | rejected
     failure_reason: str | None

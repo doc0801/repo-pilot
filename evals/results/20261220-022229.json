@@ -1,0 +1,72 @@
+{
+  "timestamp": "2026-12-20T02:22:29",
+  "model": "deepseek-flash",
+  "sandbox_mode": "docker",
+  "tasks": [
+    {
+      "id": "student-management",
+      "requirement": "做一个学生信息管理系统，包含登录、学生增删改查、分页和按姓名搜索",
+      "delivered": true,
+      "status": "done",
+      "failure_reason": null,
+      "attempts": 2,
+      "repair_rounds": 1,
+      "frontend_attempts": 1,
+      "backend_attempts": 2,
+      "frontend": {
+        "passed": true,
+        "build_ok": true,
+        "api_ok": true
+      },
+      "backend": {
+        "passed": true,
+        "pytest_ok": true,
+        "contract_ok": true
+      },
+      "token_usage": {
+        "input_tokens": 390271,
+        "output_tokens": 38791,
+        "total_tokens": 429062,
+        "calls": 29,
+        "budget": 2000000,
+        "usage_missing": 0,
+        "by_agent": {
+          "manager": {
+            "input_tokens": 715,
+            "output_tokens": 582,
+            "calls": 1
+          },
+          "architect": {
+            "input_tokens": 2588,
+            "output_tokens": 6861,
+            "calls": 1
+          },
+          "frontend": {
+            "input_tokens": 87164,
+            "output_tokens": 9419,
+            "calls": 7
+          },
+          "backend": {
+            "input_tokens": 299804,
+            "output_tokens": 21929,
+            "calls": 20
+          }
+        }
+      },
+      "estimated_cost": null,
+      "workspace": "workspaces\\20261220-022043-做一个学生信息管理系统-包含登录-学生增删改查--c9d1bc",
+      "duration_seconds": 106.33
+    }
+  ],
+  "summary": {
+    "total_tasks": 1,
+    "success_count": 1,
+    "success_rate": 1.0,
+    "avg_attempts": 2.0,
+    "avg_repair_rounds": 1.0,
+    "total_tokens": 429062,
+    "avg_tokens": 429062.0,
+    "total_estimated_cost": null,
+    "total_duration_seconds": 106.33
+  }
+}

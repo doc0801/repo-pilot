@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 from repopilot.agents.base import BaseAgent
 from repopilot.schemas.plan import DevPlan
 
@@ -22,14 +24,24 @@ class ManagerAgent(BaseAgent):
     def plan(self, requirement: str) -> DevPlan:
         self._emit("plan_start", requirement=requirement)
         structured = self.model.with_structured_output(DevPlan, include_raw=True)
-        result = structured.invoke([("system", SYSTEM_PROMPT), ("human", requirement)])
+        messages = self.context_builder.build_manager_messages(SYSTEM_PROMPT, requirement)
+        self._check_budget()
+        reserved = self._reserve_budget(messages)
+        started = time.perf_counter()
+        try:
+            result = structured.invoke(messages)
+        except Exception:
+            self._release_budget(reserved)
+            raise
+        duration_ms = (time.perf_counter() - started) * 1000
 
         if isinstance(result, dict):
-            self._record_usage(result.get("raw"))
+            self._record_usage(result.get("raw"), duration_ms=duration_ms, reserved=reserved)
             if result.get("parsing_error"):
                 raise ValueError(f"Manager 结构化输出解析失败: {result['parsing_error']}")
             plan = result.get("parsed")
         else:
+            self._release_budget(reserved)
             plan = result
 
         if plan is None:

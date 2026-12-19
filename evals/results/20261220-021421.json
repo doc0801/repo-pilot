@@ -1,0 +1,49 @@
+{
+  "timestamp": "2026-12-20T02:14:21",
+  "model": "deepseek-flash",
+  "sandbox_mode": "docker",
+  "tasks": [
+    {
+      "id": "student-management",
+      "requirement": "做一个学生信息管理系统，包含登录、学生增删改查、分页和按姓名搜索",
+      "delivered": false,
+      "status": "failed",
+      "failure_reason": "architect_failed",
+      "attempts": 0,
+      "repair_rounds": 0,
+      "frontend_attempts": 0,
+      "backend_attempts": 0,
+      "frontend": null,
+      "backend": null,
+      "token_usage": {
+        "input_tokens": 715,
+        "output_tokens": 905,
+        "total_tokens": 1620,
+        "calls": 1,
+        "budget": 2000000,
+        "usage_missing": 0,
+        "by_agent": {
+          "manager": {
+            "input_tokens": 715,
+            "output_tokens": 905,
+            "calls": 1
+          }
+        }
+      },
+      "estimated_cost": null,
+      "workspace": "workspaces\\20261220-021350-做一个学生信息管理系统-包含登录-学生增删改查--2103b1",
+      "duration_seconds": 30.92
+    }
+  ],
+  "summary": {
+    "total_tasks": 1,
+    "success_count": 0,
+    "success_rate": 0.0,
+    "avg_attempts": 0.0,
+    "avg_repair_rounds": 0.0,
+    "total_tokens": 1620,
+    "avg_tokens": 1620.0,
+    "total_estimated_cost": null,
+    "total_duration_seconds": 30.92
+  }
+}

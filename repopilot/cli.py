@@ -11,7 +11,7 @@ from rich.table import Table
 
 from repopilot import __version__
 from repopilot.budget import BudgetExceededError, TokenTracker
-from repopilot.checkpoint import create_checkpointer
+from repopilot.checkpoint import create_checkpointer, validate_resume
 from repopilot.config import Settings
 from repopilot.eval_runner import load_tasks, render_markdown, run_eval
 from repopilot.events.logger import EventLogger
@@ -20,6 +20,7 @@ from repopilot.gates.frontend import FrontendGateResult
 from repopilot.llm import build_chat_model
 from repopilot.runner import (
     build_runtime,
+    ensure_sandbox_allowed,
     extract_interrupts,
     interrupt_payload,
     invoke_with_approvals,
@@ -27,6 +28,7 @@ from repopilot.runner import (
 )
 from repopilot.schemas.architecture import ArchitectOutput
 from repopilot.schemas.plan import DevPlan
+from repopilot.status import collect_status
 from repopilot.workspace.manager import create_run_workspace
 
 app = typer.Typer(
@@ -51,13 +53,14 @@ def run(
     """执行一次生成流程：需求 → 计划 → 契约 → 前后端并行生成 → 门禁 → 交付。"""
     settings = Settings()
     try:
+        ensure_sandbox_allowed(settings)
         model = build_chat_model(settings)
     except RuntimeError as exc:
         console.print(f"[red]{exc}[/]")
         raise typer.Exit(code=1) from None
 
     workspace = create_run_workspace(settings.workspace_root, requirement)
-    logger = EventLogger(workspace / "events.jsonl")
+    logger = EventLogger(workspace / "events.jsonl", run_id=workspace.name)
     logger.emit(
         "cli",
         "run_start",
@@ -105,12 +108,13 @@ def resume(
         console.print(f"[red]工作区不存在:[/] {workspace}")
         raise typer.Exit(code=1)
     try:
+        ensure_sandbox_allowed(settings)
         model = build_chat_model(settings)
     except RuntimeError as exc:
         console.print(f"[red]{exc}[/]")
         raise typer.Exit(code=1) from None
 
-    logger = EventLogger(workspace / "events.jsonl")
+    logger = EventLogger(workspace / "events.jsonl", run_id=run_id)
     checkpointer = create_checkpointer(settings.db_url)
     graph, tracker = build_runtime(settings, model, workspace, logger, checkpointer)
     config = {"configurable": {"thread_id": run_id}}
@@ -121,6 +125,13 @@ def resume(
     pending = extract_interrupts(snapshot)
     if not pending:
         console.print("[yellow]该运行没有待审批的暂停[/]")
+        raise typer.Exit(code=1)
+
+    consistency = validate_resume(workspace, dict(snapshot.values))
+    if consistency:
+        console.print("[red]恢复校验失败，工作区与 checkpoint 不一致：[/]")
+        for problem in consistency:
+            console.print(f"  - {problem}")
         raise typer.Exit(code=1)
 
     approve = auto_approve or settings.auto_approve
@@ -155,6 +166,7 @@ def eval_cmd(
     """在固定评测集上运行完整流水线，输出成功率、修复轮数与 Token 统计。"""
     settings = Settings()
     try:
+        ensure_sandbox_allowed(settings)
         model = build_chat_model(settings)
     except RuntimeError as exc:
         console.print(f"[red]{exc}[/]")
@@ -179,12 +191,85 @@ def eval_cmd(
         raise typer.Exit(code=1)
 
 
-def _ask_approval(payload: dict) -> bool:
+@app.command()
+def status(run_id: str = typer.Argument(..., help="要查看的 run_id（workspaces 下的目录名）")) -> None:
+    """查看一次运行的当前状态、审批等待、Token 用量与门禁摘要。"""
+    settings = Settings()
+    try:
+        info = collect_status(settings, run_id)
+    except FileNotFoundError as exc:
+        console.print(f"[red]{exc}[/]")
+        raise typer.Exit(code=1) from None
+
+    table = Table(title=f"运行状态: {run_id}")
+    table.add_column("项目", style="cyan")
+    table.add_column("值")
+    usage = info.get("token_usage") or {}
+    frontend = info.get("frontend") or {}
+    backend = info.get("backend") or {}
+    rows = [
+        ("需求", info.get("requirement") or "-"),
+        ("状态", str(info.get("status"))),
+        ("失败原因", str(info.get("failure_reason") or "-")),
+        ("门禁轮次", str(info.get("attempts", 0))),
+        ("契约版本", str(info.get("contract_version") or "-")),
+        ("待审批", str(info.get("pending_approval") or "无")),
+        ("下一节点", ", ".join(info.get("next_nodes") or []) or "-"),
+        (
+            "Token",
+            (
+                f"total={usage.get('total_tokens', 0)} "
+                f"(input={usage.get('input_tokens', 0)}, output={usage.get('output_tokens', 0)}, "
+                f"calls={usage.get('calls', 0)})"
+            ),
+        ),
+        (
+            "前端门禁",
+            (
+                f"passed={frontend.get('passed')} build_ok={frontend.get('build_ok')} "
+                f"api_ok={frontend.get('api_ok')}"
+            ),
+        ),
+        (
+            "后端门禁",
+            (
+                f"passed={backend.get('passed')} pytest_ok={backend.get('pytest_ok')} "
+                f"contract_ok={backend.get('contract_ok')}"
+            ),
+        ),
+        ("事件数", str(info.get("events_count", 0))),
+        ("工作区", info.get("workspace", "")),
+    ]
+    for key, value in rows:
+        table.add_row(key, value)
+    console.print(table)
+    by_agent = usage.get("by_agent") or {}
+    if by_agent:
+        agent_table = Table(title="按 Agent 的 Token 用量")
+        agent_table.add_column("Agent", style="cyan")
+        agent_table.add_column("input")
+        agent_table.add_column("output")
+        agent_table.add_column("calls")
+        for name, stats in by_agent.items():
+            agent_table.add_row(
+                name,
+                str(stats.get("input_tokens", 0)),
+                str(stats.get("output_tokens", 0)),
+                str(stats.get("calls", 0)),
+            )
+        console.print(agent_table)
+    if info.get("checkpoint_error"):
+        console.print(f"[yellow]checkpoint 读取失败:[/] {info['checkpoint_error']}")
+
+
+def _ask_approval(payload: dict) -> dict:
     kind = payload.get("type")
     if kind == "contract_approval":
         console.print("\n[bold yellow]需要审批：API 契约[/]")
         console.print(f"需求摘要: {payload.get('summary', '')}")
         console.print(f"实体: {'、'.join(payload.get('entities', [])) or '无'}")
+        if payload.get("contract_version"):
+            console.print(f"契约版本: {payload['contract_version']}")
         table = Table(title="待确认接口")
         table.add_column("方法", style="cyan")
         table.add_column("路径")
@@ -205,10 +290,13 @@ def _ask_approval(payload: dict) -> bool:
                 )
             )
         console.print(f"契约文件: {payload.get('contract_path', '')}")
-        return typer.confirm("是否批准该契约并继续开发？", default=True)
+        approved = typer.confirm("是否批准该契约并继续开发？", default=True)
+        return _decision_dict(approved)
     if kind == "delivery_approval":
         console.print("\n[bold yellow]需要审批：交付确认[/]")
         console.print(f"工作区: {payload.get('workspace', '')}")
+        if payload.get("contract_version"):
+            console.print(f"契约版本: {payload['contract_version']}")
         frontend = payload.get("frontend", {})
         backend = payload.get("backend", {})
         console.print(
@@ -220,8 +308,17 @@ def _ask_approval(payload: dict) -> bool:
             f"契约一致性={'通过' if backend.get('contract_ok') else '未通过'}"
         )
         console.print(f"尝试轮次: {payload.get('attempts', 0)}")
-        return typer.confirm("是否批准交付？", default=True)
-    return typer.confirm("是否批准继续？", default=True)
+        approved = typer.confirm("是否批准交付？", default=True)
+        return _decision_dict(approved)
+    approved = typer.confirm("是否批准继续？", default=True)
+    return _decision_dict(approved)
+
+
+def _decision_dict(approved: bool) -> dict:
+    comment = ""
+    if not approved:
+        comment = typer.prompt("拒绝原因（可选，直接回车跳过）", default="", show_default=False)
+    return {"approved": approved, "comment": comment, "reviewer": "cli-user"}
 
 
 def _abort_on_budget(workspace: Path, logger: EventLogger, tracker: TokenTracker, exc) -> None:

@@ -76,6 +76,77 @@ def test_backend_gate_passes_for_matching_backend(tmp_path):
     assert result.contract_problems == []
 
 
+def _write_ping_backend(tmp_path):
+    app_dir = tmp_path / "backend" / "app"
+    tests_dir = tmp_path / "backend" / "tests"
+    app_dir.mkdir(parents=True, exist_ok=True)
+    tests_dir.mkdir(parents=True, exist_ok=True)
+    (app_dir / "__init__.py").write_text("", encoding="utf-8")
+    (app_dir / "main.py").write_text(PING_MAIN, encoding="utf-8")
+    (tests_dir / "test_ping.py").write_text(PING_TEST, encoding="utf-8")
+
+
+def test_backend_gate_structured_feedback_and_logs(tmp_path):
+    _write_ping_contract(tmp_path)
+    _write_ping_backend(tmp_path)
+
+    result = BackendGate(tmp_path).run(attempt=2)
+
+    assert result.passed
+    feedback = result.feedback
+    assert feedback is not None
+    assert feedback.gate_name == "backend"
+    assert feedback.passed is True
+    assert feedback.failure_code is None
+    assert feedback.attempt == 2
+    assert feedback.reproduction
+    assert (tmp_path / "logs" / "backend-pytest.log").is_file()
+
+
+def test_backend_gate_reports_test_failure_feedback(tmp_path):
+    _write_ping_contract(tmp_path)
+    _write_ping_backend(tmp_path)
+    (tmp_path / "backend" / "tests" / "test_ping.py").write_text(
+        "def test_fail():\n    assert False\n", encoding="utf-8"
+    )
+
+    result = BackendGate(tmp_path).run(attempt=1)
+
+    assert not result.passed
+    feedback = result.feedback
+    assert feedback is not None
+    assert feedback.failure_code == "TEST_FAILED"
+    assert feedback.log_ref == "logs/backend-pytest.log"
+    assert (tmp_path / "logs" / "backend-pytest.log").is_file()
+
+
+def test_backend_gate_detects_manifest_tamper(tmp_path):
+    from repopilot.workspace.manifest import build_manifest
+
+    _write_ping_contract(tmp_path)
+    _write_ping_backend(tmp_path)
+    manifest_ref = build_manifest(tmp_path, "backend", "backend")
+    (tmp_path / "backend" / "app" / "main.py").write_text("broken", encoding="utf-8")
+
+    result = BackendGate(tmp_path).run(manifest_path=manifest_ref)
+
+    assert not result.passed
+    assert result.feedback is not None
+    assert result.feedback.failure_code == "ARTIFACT_HASH_MISMATCH"
+    assert "backend/app/main.py" in result.feedback.affected_files
+
+
+def test_backend_gate_detects_contract_hash_mismatch(tmp_path):
+    _write_ping_contract(tmp_path)
+    _write_ping_backend(tmp_path)
+
+    result = BackendGate(tmp_path).run(expected_contract_hash="0" * 64)
+
+    assert not result.passed
+    assert result.feedback is not None
+    assert result.feedback.failure_code == "CONTRACT_VERSION_MISMATCH"
+
+
 def test_backend_gate_fails_without_backend(tmp_path):
     _write_ping_contract(tmp_path)
 

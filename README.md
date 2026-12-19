@@ -13,8 +13,11 @@
 - **人工审批**：契约确认与交付确认两处 `interrupt` 暂停，支持 `resume` 跨进程恢复。
 - **Docker 沙箱**：门禁命令在受限容器中执行（CPU/内存/PID 限制、测试阶段禁网），可切换回宿主机 subprocess。
 - **过程可追溯**：每次 run 独立工作区 + git 提交，产出 Diff、测试报告、结构化事件日志与 Token 用量。
-- **能力受控**：Skills 分级注册，文件访问限定在工作区内，越界路径直接拒绝。
-- **可度量**：内置固定评测集与 `repopilot eval`，输出交付成功率、修复轮数与 Token 统计。
+- **能力受控**：Skills 分级注册，文件访问限定在工作区内，越界路径直接拒绝；Frontend/Backend 写入目录互相隔离。
+- **产物可校验**：每轮生成输出 manifest（路径/大小/SHA-256），门禁与恢复前校验契约哈希和产物哈希。
+- **结构化反馈**：门禁输出 `GateFeedback`（failure_code、影响文件、复现命令、日志路径），完整日志落盘 `logs/`。
+- **上下文受控**：统一 ContextBuilder 构建 messages，工具输出与文件读取有上限，重试不累积历史对话。
+- **可度量**：内置固定评测集与 `repopilot eval`，输出交付成功率、修复轮数与 Token 统计；Token 用量持久化，支持 `status` 查询。
 
 ## 工作原理
 
@@ -68,6 +71,9 @@ repopilot run "做一个图书管理系统，包含图书的增删改查、分�
 # 审批点被中止或进程退出后，从 SQLite Checkpointer 恢复
 repopilot resume <run_id>
 
+# 查看一次运行的状态、审批等待、Token 用量与门禁摘要
+repopilot status <run_id>
+
 # 在固定评测集上运行并输出统计
 repopilot eval --limit 1
 repopilot eval --task book-management
@@ -82,11 +88,18 @@ repopilot eval --task book-management
 ```text
 workspaces/20261220-005609-做一个学生信息管理系统-.../
 ├── .gitignore
+├── run_meta.json             # run_id、原始需求、创建时间
 ├── plan.json                 # Manager 输出的结构化开发计划
+├── token_usage.json          # 累计 Token 用量（含 by_agent，resume 续算）
 ├── contract/
 │   ├── openapi.json          # Architect 定义的 API 契约
 │   ├── architecture.json     # 数据模型 / 接口 / 前端页面清单
+│   ├── meta.json             # 契约版本与 SHA-256（冻结校验）
 │   └── backend-openapi.json  # 后端实际导出的 OpenAPI（用于 diff）
+├── manifests/
+│   ├── frontend.json         # 前端产物清单（路径/大小/SHA-256）
+│   └── backend.json          # 后端产物清单
+├── logs/                     # 完整门禁日志（pytest / build / contract diff / api coverage）
 ├── backend/
 │   ├── app/                  # FastAPI 应用（main / models / schemas / auth / routers）
 │   ├── tests/                # Backend Agent 生成的 pytest 测试
@@ -95,8 +108,8 @@ workspaces/20261220-005609-做一个学生信息管理系统-.../
 │   ├── src/                  # Vue3 页面、路由、api 封装
 │   ├── package.json
 │   └── vite.config.js
-├── events.jsonl              # 结构化事件日志（工具调用、门禁、审批、token 用量、git 提交）
-└── gate_result.json          # 门禁结果、失败原因、Token 统计
+├── events.jsonl              # 结构化事件日志（含 run_id/event_id/耗时/审批/Token/git）
+└── gate_result.json          # 门禁结果、失败原因、审批记录、Token 统计
 ```
 
 `gate_result.json` 摘要（成功示例）：
@@ -105,15 +118,16 @@ workspaces/20261220-005609-做一个学生信息管理系统-.../
 {
   "passed": true,
   "status": "done",
-  "attempts": 3,
+  "attempts": 2,
   "failure_reason": null,
+  "contract_version": "v1-694d509c",
   "contract_approved": true,
   "delivery_approved": true,
   "token_usage": {
-    "input_tokens": 1358272,
-    "output_tokens": 72146,
-    "total_tokens": 1430418,
-    "calls": 66,
+    "input_tokens": 390271,
+    "output_tokens": 38791,
+    "total_tokens": 429062,
+    "calls": 29,
     "budget": 2000000
   },
   "frontend": {"passed": true, "build_ok": true, "api_ok": true},
@@ -129,9 +143,9 @@ workspaces/20261220-005609-做一个学生信息管理系统-.../
 
 | 任务 | 是否交付 | 修复轮数 | 前端构建 | 接口覆盖 | 后端 pytest | 契约一致 | Token |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| student-management | 是 | 2 | 通过 | 通过 | 通过 | 通过 | 1430418 |
+| student-management | 是 | 1 | 通过 | 通过 | 通过 | 通过 | 429062 |
 
-汇总：成功率 1/1（100%），平均修复轮数 2.0，总 Token 1,430,418。完整结果保存在 `evals/results/latest.json`，运行 `repopilot eval` 可补齐其余任务。
+汇总：成功率 1/1（100%），平均修复轮数 1.0，总 Token 429,062。完整结果保存在 `evals/results/latest.json`，运行 `repopilot eval` 可补齐其余任务。
 
 ## 项目结构
 
@@ -145,13 +159,14 @@ repopilot/
 ├── costs.py          # 可选成本估算
 ├── config.py         # 环境变量配置
 ├── llm.py            # OpenAI 兼容模型接入
+├── status.py         # 运行状态查询
 ├── graph/            # LangGraph 主图、State、条件边、并行分发、审批节点
-├── agents/           # manager / architect / frontend / backend
-├── schemas/          # 节点 I/O 的 Pydantic 模型
+├── agents/           # manager / architect / frontend / backend / context_builder
+├── schemas/          # 节点 I/O 模型 + protocol.py（AgentPayload/GateFeedback/ApprovalDecision）
 ├── skills/           # Skills Registry 与内置文件/搜索能力
-├── gates/            # 契约 diff、前端门禁、后端门禁
-├── sandbox/          # subprocess / Docker 执行器
-├── workspace/        # 工作区与 git 提交
+├── gates/            # 契约 diff、前端门禁、后端门禁（结构化 GateFeedback）
+├── sandbox/          # subprocess / Docker 执行器（环境变量脱敏）
+├── workspace/        # 工作区、git 提交、run_meta、manifest
 └── events/           # 结构化事件日志
 evals/
 ├── tasks.json        # 固定评测需求集

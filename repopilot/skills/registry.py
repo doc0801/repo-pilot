@@ -39,11 +39,28 @@ class SkillRegistry:
         *,
         max_level: SkillLevel = SkillLevel.WRITE,
         approver: Callable[[Skill, BaseModel], bool] | None = None,
+        write_prefixes: tuple[str, ...] | None = None,
     ) -> None:
         self.workspace = Path(workspace).resolve()
         self.max_level = max_level
         self.approver = approver
+        self.write_prefixes = tuple(write_prefixes) if write_prefixes else None
         self._skills: dict[str, Skill] = {}
+
+    def ensure_write_allowed(self, target: Path) -> None:
+        """写入边界：只允许写入指定的一级目录（如 frontend/ 或 backend/）。"""
+        if not self.write_prefixes:
+            return
+        resolved = Path(target).resolve()
+        try:
+            relative = resolved.relative_to(self.workspace)
+        except ValueError as exc:
+            raise SkillError(f"路径越界，拒绝访问工作区外的路径: {target}") from exc
+        first = relative.parts[0] if relative.parts else ""
+        if first not in self.write_prefixes:
+            raise SkillError(
+                f"写入路径不在允许目录 {list(self.write_prefixes)} 内: {relative.as_posix()}"
+            )
 
     def register(self, skill: Skill) -> None:
         if skill.name in self._skills:

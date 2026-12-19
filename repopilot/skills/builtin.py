@@ -11,10 +11,14 @@ from pydantic import BaseModel, Field
 from repopilot.skills.registry import Skill, SkillError, SkillLevel, SkillRegistry
 
 IGNORED_DIRS = {".git", "node_modules", "__pycache__", ".venv", "dist", ".pytest_cache"}
+MAX_READ_CHARS = 12000
+MAX_WRITE_CHARS = 200000
 
 
 class ReadFileArgs(BaseModel):
     path: str = Field(description="相对工作区根目录的文件路径")
+    start_line: int | None = Field(default=None, ge=1, description="起始行号（从 1 开始，含）")
+    end_line: int | None = Field(default=None, ge=1, description="结束行号（含）")
 
 
 class ListDirArgs(BaseModel):
@@ -44,7 +48,22 @@ def _read_file(workspace: Path):
         target = _resolve(workspace, args.path)
         if not target.is_file():
             raise SkillError(f"文件不存在: {args.path}")
-        return target.read_text(encoding="utf-8")
+        text = target.read_text(encoding="utf-8")
+        if args.start_line is None and args.end_line is None and len(text) <= MAX_READ_CHARS:
+            return text
+
+        lines = text.splitlines(keepends=True)
+        start = args.start_line or 1
+        end = args.end_line or len(lines)
+        if end < start:
+            raise SkillError(f"非法行范围: start_line={start}, end_line={end}")
+        selected = "".join(lines[start - 1 : end])
+        if len(selected) > MAX_READ_CHARS:
+            selected = (
+                selected[:MAX_READ_CHARS]
+                + f"\n...[内容已截断，共 {len(selected)} 字符；请用 start_line/end_line 分段读取]"
+            )
+        return selected
 
     return handler
 
@@ -93,11 +112,16 @@ def _search_code(workspace: Path):
     return handler
 
 
-def _write_file(workspace: Path):
+def _write_file(workspace: Path, registry: SkillRegistry):
     def handler(args: WriteFileArgs) -> str:
+        if len(args.content) > MAX_WRITE_CHARS:
+            raise SkillError(
+                f"写入内容超过上限 {MAX_WRITE_CHARS} 字符（实际 {len(args.content)} 字符）"
+            )
         target = _resolve(workspace, args.path)
         if target.is_dir():
             raise SkillError(f"目标是目录，无法写入: {args.path}")
+        registry.ensure_write_allowed(target)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(args.content, encoding="utf-8")
         return f"已写入 {args.path}（{len(args.content)} 字符）"
@@ -110,13 +134,19 @@ def build_default_registry(
     *,
     max_level: SkillLevel = SkillLevel.WRITE,
     approver=None,
+    write_prefixes: tuple[str, ...] | None = None,
 ) -> SkillRegistry:
     workspace = Path(workspace).resolve()
-    registry = SkillRegistry(workspace, max_level=max_level, approver=approver)
+    registry = SkillRegistry(
+        workspace,
+        max_level=max_level,
+        approver=approver,
+        write_prefixes=write_prefixes,
+    )
     registry.register(
         Skill(
             name="read_file",
-            description="读取工作区内的文本文件",
+            description="读取工作区内的文本文件，支持 start_line/end_line 分段读取",
             args_schema=ReadFileArgs,
             level=SkillLevel.READ,
             handler=_read_file(workspace),
@@ -146,7 +176,7 @@ def build_default_registry(
             description="向工作区内写入文本文件（自动创建父目录）",
             args_schema=WriteFileArgs,
             level=SkillLevel.WRITE,
-            handler=_write_file(workspace),
+            handler=_write_file(workspace, registry),
         )
     )
     return registry
