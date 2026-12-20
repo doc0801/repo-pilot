@@ -6,6 +6,7 @@ from repopilot.agents.tool_agent import ToolLoopAgent
 from repopilot.gates.frontend import FrontendGateResult
 from repopilot.schemas.architecture import ArchitectOutput
 from repopilot.schemas.protocol import GateFeedback
+from repopilot.schemas.revision import RevisionPlan
 from repopilot.skills.registry import SkillRegistry
 
 SYSTEM_PROMPT = """你是 RepoPilot 的 Frontend Agent，负责根据 Architect 的架构设计与 OpenAPI 契约，在工作区的 frontend/ 目录下生成可构建的 Vue3 + Element Plus 前端项目。
@@ -78,4 +79,34 @@ class FrontendAgent(ToolLoopAgent):
         )
         summary = self._run_tool_loop(messages)
         self._emit("generate_done", summary=summary[:200])
+        return summary
+
+    def generate_revision(
+        self,
+        architecture: ArchitectOutput,
+        contract: dict,
+        revision_plan: RevisionPlan,
+        feedback: GateFeedback | FrontendGateResult | None = None,
+    ) -> str:
+        self._emit(
+            "revision_start",
+            retry=feedback is not None,
+            scope=revision_plan.scope,
+            user_request=revision_plan.user_request,
+        )
+        feedback_text = (
+            self.context_builder.format_frontend_feedback(feedback)
+            if feedback is not None
+            else None
+        )
+        intro = self.context_builder.format_revision_intro(revision_plan, "frontend")
+        messages = self.context_builder.build_worker_messages(
+            SYSTEM_PROMPT,
+            intro,
+            architecture,
+            contract,
+            feedback_text=feedback_text,
+        )
+        summary = self._run_tool_loop(messages)
+        self._emit("revision_done", summary=summary[:200])
         return summary

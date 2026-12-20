@@ -6,6 +6,7 @@ from repopilot.agents.tool_agent import ToolLoopAgent
 from repopilot.gates.backend import GateResult
 from repopilot.schemas.architecture import ArchitectOutput
 from repopilot.schemas.protocol import GateFeedback
+from repopilot.schemas.revision import RevisionPlan
 from repopilot.skills.registry import SkillRegistry
 
 SYSTEM_PROMPT = """你是 RepoPilot 的 Backend Agent，负责根据 Architect 的架构设计与 OpenAPI 契约，在工作区的 backend/ 目录下生成可运行的 FastAPI 后端代码与 pytest 测试。
@@ -72,4 +73,34 @@ class BackendAgent(ToolLoopAgent):
         )
         summary = self._run_tool_loop(messages)
         self._emit("generate_done", summary=summary[:200])
+        return summary
+
+    def generate_revision(
+        self,
+        architecture: ArchitectOutput,
+        contract: dict,
+        revision_plan: RevisionPlan,
+        feedback: GateFeedback | GateResult | None = None,
+    ) -> str:
+        self._emit(
+            "revision_start",
+            retry=feedback is not None,
+            scope=revision_plan.scope,
+            user_request=revision_plan.user_request,
+        )
+        feedback_text = (
+            self.context_builder.format_backend_feedback(feedback)
+            if feedback is not None
+            else None
+        )
+        intro = self.context_builder.format_revision_intro(revision_plan, "backend")
+        messages = self.context_builder.build_worker_messages(
+            SYSTEM_PROMPT,
+            intro,
+            architecture,
+            contract,
+            feedback_text=feedback_text,
+        )
+        summary = self._run_tool_loop(messages)
+        self._emit("revision_done", summary=summary[:200])
         return summary

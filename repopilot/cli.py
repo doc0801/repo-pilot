@@ -18,6 +18,7 @@ from repopilot.events.logger import EventLogger
 from repopilot.gates.backend import GateResult
 from repopilot.gates.frontend import FrontendGateResult
 from repopilot.llm import build_chat_model
+from repopilot.revision.service import run_revision
 from repopilot.runner import (
     build_runtime,
     ensure_sandbox_allowed,
@@ -28,6 +29,7 @@ from repopilot.runner import (
 )
 from repopilot.schemas.architecture import ArchitectOutput
 from repopilot.schemas.plan import DevPlan
+from repopilot.schemas.revision import RevisionPlan, RevisionRecord
 from repopilot.status import collect_status
 from repopilot.trace import load_trace
 from repopilot.workspace.manager import create_run_workspace
@@ -153,6 +155,43 @@ def resume(
 
     summary = summarize_run(settings, workspace, logger, tracker, result)
     _print_summary(summary, settings)
+
+
+@app.command()
+def revise(
+    run_id: str = typer.Argument(..., help="要修订的原项目 run_id（workspaces 下的目录名）"),
+    request: str = typer.Argument(..., help="增量修改需求"),
+    auto_approve: bool = typer.Option(False, "--auto-approve", help="跳过契约确认与交付确认"),
+) -> None:
+    """在隔离工作区对已有项目执行增量修订，验收通过后合并回原项目。"""
+    settings = Settings()
+    try:
+        ensure_sandbox_allowed(settings)
+        model = build_chat_model(settings)
+    except RuntimeError as exc:
+        console.print(f"[red]{exc}[/]")
+        raise typer.Exit(code=1) from None
+
+    try:
+        summary = run_revision(
+            settings,
+            model,
+            run_id,
+            request,
+            auto_approve=auto_approve,
+            ask_approval=_ask_approval,
+        )
+    except BudgetExceededError as exc:
+        console.print(f"[red]执行中止:[/] {exc}")
+        raise typer.Exit(code=1) from None
+    except (click.Abort, EOFError):
+        console.print("[yellow]审批已中止，修订工作区已保留。[/]")
+        raise typer.Exit(code=1) from None
+    except Exception as exc:  # noqa: BLE001
+        console.print(f"[red]修订失败:[/] {exc}")
+        raise typer.Exit(code=1) from None
+
+    _print_revision_summary(summary, settings)
 
 
 @app.command("eval")
@@ -329,6 +368,10 @@ def _ask_approval(payload: dict) -> dict:
     kind = payload.get("type")
     if kind == "contract_approval":
         console.print("\n[bold yellow]需要审批：API 契约[/]")
+        if payload.get("revision_id"):
+            console.print(
+                f"增量修订: {payload['revision_id']}（基于 {payload.get('base_revision')}）"
+            )
         console.print(f"需求摘要: {payload.get('summary', '')}")
         console.print(f"实体: {'、'.join(payload.get('entities', [])) or '无'}")
         if payload.get("contract_version"):
@@ -357,6 +400,11 @@ def _ask_approval(payload: dict) -> dict:
         return _decision_dict(approved)
     if kind == "delivery_approval":
         console.print("\n[bold yellow]需要审批：交付确认[/]")
+        if payload.get("revision_id"):
+            console.print(
+                f"增量修订: {payload['revision_id']}（基于 {payload.get('base_revision')}，"
+                f"scope={payload.get('scope') or '-'}）"
+            )
         console.print(f"工作区: {payload.get('workspace', '')}")
         if payload.get("contract_version"):
             console.print(f"契约版本: {payload['contract_version']}")
@@ -459,6 +507,54 @@ def _print_summary(summary: dict, settings: Settings) -> None:
             console.print(f"[yellow]Architect 错误:[/] {summary['architect_error']}")
         console.print("[red]本次运行未交付[/]")
         raise typer.Exit(code=1)
+
+
+def _print_revision_summary(summary: dict, settings: Settings) -> None:
+    plan: RevisionPlan | None = summary.get("revision_plan")
+    fg: FrontendGateResult | None = summary.get("frontend_gate")
+    bg: GateResult | None = summary.get("backend_gate")
+    token_usage = summary.get("token_usage") or {}
+    record: RevisionRecord | None = summary.get("revision_record")
+    console.print(
+        f"\n[bold green]增量修订[/] {summary.get('revision_id')} "
+        f"（基于 {summary.get('base_revision')}）"
+    )
+    if plan is not None:
+        console.print(
+            f"修订范围: [bold]{plan.scope}[/]  风险: {plan.risk_level}  "
+            f"置信度: {plan.confidence}"
+        )
+        console.print(f"修改摘要: {plan.change_summary}")
+        console.print(f"判断依据: {plan.reason}")
+        if plan.affected_files:
+            console.print("受影响文件: " + "、".join(plan.affected_files))
+        if plan.acceptance_criteria:
+            console.print("验收条件:")
+            for index, item in enumerate(plan.acceptance_criteria, start=1):
+                console.print(f"  {index}. {item}")
+    if fg is not None and bg is not None:
+        _print_gates(fg, bg, summary.get("attempts", 0))
+    console.print(
+        f"  Token 用量: input={token_usage.get('input_tokens', 0)} "
+        f"output={token_usage.get('output_tokens', 0)} "
+        f"total={token_usage.get('total_tokens', 0)} / 预算={token_usage.get('budget', 0)}"
+        f"（{token_usage.get('calls', 0)} 次调用）"
+    )
+    console.print(f"修订工作区: [bold]{summary.get('revision_workspace')}[/]")
+    if summary.get("accepted"):
+        console.print(
+            f"[bold green]修订已验收并合并回原项目[/] {summary.get('canonical_workspace')} "
+            f"（commit={record.git_commit if record else '-'}）"
+        )
+        if record is not None and record.diff_stat:
+            console.print(f"变更统计:\n{record.diff_stat}")
+        return
+    if summary.get("failure_reason") or summary.get("merge_error"):
+        console.print(
+            f"[red]失败原因:[/] {summary.get('failure_reason') or summary.get('merge_error')}"
+        )
+    console.print("[red]修订未合并，原项目保持不变；修订工作区已保留用于排查[/]")
+    raise typer.Exit(code=1)
 
 
 def _print_eval(payload: dict, settings: Settings) -> None:

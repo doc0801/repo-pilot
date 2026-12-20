@@ -13,6 +13,7 @@ from repopilot.gates.frontend import FrontendGateResult
 from repopilot.schemas.architecture import ArchitectOutput
 from repopilot.schemas.plan import DevPlan
 from repopilot.schemas.protocol import GateFeedback
+from repopilot.schemas.revision import RevisionPlan
 
 MAX_TOOL_OUTPUT_CHARS = 14000
 MAX_CONTRACT_JSON_CHARS = 40000
@@ -192,6 +193,123 @@ class ContextBuilder:
 
     def build_manager_messages(self, system_prompt: str, requirement: str) -> list[tuple[str, str]]:
         return [("system", system_prompt), ("human", requirement)]
+
+    def build_revision_manager_messages(
+        self,
+        system_prompt: str,
+        project_context: dict[str, Any],
+        user_request: str,
+    ) -> list[tuple[str, str]]:
+        """修订模式 Manager 上下文：项目摘要 + 契约摘要 + 文件清单 + 历史修订。"""
+        parts: list[str] = [
+            f"原项目 run_id: {project_context.get('run_id', '')}",
+            f"当前版本: {project_context.get('current_revision', 'initial')}",
+            f"原需求: {project_context.get('requirement', '')}",
+        ]
+        revisions = project_context.get("revisions") or []
+        if revisions:
+            lines = ["历史修订:"]
+            for item in revisions[-10:]:
+                lines.append(
+                    f"- {item.get('revision_id')}: scope={item.get('scope')} "
+                    f"status={item.get('status')} request={item.get('user_request', '')[:120]}"
+                )
+            parts.append("\n".join(lines))
+
+        plan = project_context.get("plan") or {}
+        modules = plan.get("modules") or []
+        if modules:
+            parts.append(
+                "当前模块: "
+                + "；".join(
+                    f"{m.get('name', '')}: {m.get('description', '')}" for m in modules
+                )
+            )
+
+        architecture_data = project_context.get("architecture") or {}
+        if architecture_data:
+            try:
+                arch = ArchitectOutput.model_validate(architecture_data)
+                parts.append(architecture_digest(arch))
+            except Exception:  # noqa: BLE001
+                parts.append("当前架构: (architecture.json 无法解析)")
+
+        contract = project_context.get("contract") or {}
+        if contract:
+            digest = contract_digest(contract, "contract/openapi.json")
+            parts.append("当前契约摘要:\n" + _fit_text(digest, 3500, hint="完整契约见 contract/openapi.json"))
+
+        gate = project_context.get("gate_result") or {}
+        if gate:
+            parts.append(
+                "最近门禁: "
+                f"status={gate.get('status')} attempts={gate.get('attempts', 0)} "
+                f"contract_version={project_context.get('contract_version', '')}"
+            )
+
+        files = project_context.get("files") or []
+        if files:
+            file_text = "\n".join(files)
+            parts.append(
+                "项目文件清单（affected_files 只能从这些真实路径中选择）:\n"
+                + _fit_text(file_text, 2500, hint="文件较多，仅展示部分")
+            )
+        parts.append(f"用户修改需求:\n{user_request}")
+        return [("system", system_prompt), ("human", "\n\n".join(parts))]
+
+    def build_revision_architect_messages(
+        self,
+        system_prompt: str,
+        plan: DevPlan,
+        current_architecture: ArchitectOutput,
+        current_contract: dict[str, Any],
+        revision_plan: RevisionPlan,
+        feedback: str | None = None,
+    ) -> list:
+        contract_digest_text = contract_digest(current_contract, "contract/openapi.json")
+        revision_text = json.dumps(revision_plan.model_dump(), ensure_ascii=False, indent=2)
+        human = "\n\n".join(
+            [
+                "开发计划：\n" + json.dumps(plan.model_dump(), ensure_ascii=False, indent=2),
+                "当前架构设计（需在其基础上增量修改）：\n"
+                + json.dumps(current_architecture.model_dump(), ensure_ascii=False, indent=2),
+                "当前契约摘要：\n" + contract_digest_text,
+                "修订需求（RevisionPlan）：\n" + revision_text,
+                (
+                    "要求：只修改与本次修订相关的实体/字段/接口/页面，保持未受影响部分不变；"
+                    "输出完整更新后的架构设计（不能只输出 diff）。"
+                ),
+            ]
+        )
+        messages = [SystemMessage(content=system_prompt), HumanMessage(content=human)]
+        if feedback:
+            messages.append(
+                HumanMessage(content=f"上次设计未通过校验，请修正以下问题：\n{feedback}")
+            )
+        return messages
+
+    def format_revision_intro(self, revision_plan: RevisionPlan, side: str) -> str:
+        """修订模式下 Worker 的任务说明。"""
+        lines = [
+            "【增量修订模式】当前工作区已有可运行项目，本次不是从零生成，而是在现有代码上做最小修改。",
+            f"修订范围 scope: {revision_plan.scope}",
+            f"用户修改需求: {revision_plan.user_request}",
+            f"修改摘要: {revision_plan.change_summary}",
+        ]
+        if revision_plan.affected_files:
+            lines.append("建议关注的文件: " + "、".join(revision_plan.affected_files))
+        if revision_plan.acceptance_criteria:
+            lines.append("验收条件: " + "；".join(revision_plan.acceptance_criteria))
+        lines.extend(
+            [
+                (
+                    f"你只能修改 {side}/ 目录下的文件；先使用 list_dir / read_file 查看现有代码，"
+                    "再做必要修改，不要重写与本次需求无关的文件。"
+                ),
+                "完成后用简短文字总结修改了哪些文件。",
+            ]
+        )
+        return "\n".join(lines)
 
     def build_architect_messages(
         self,

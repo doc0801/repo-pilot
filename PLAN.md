@@ -190,3 +190,44 @@ repo-pilot/
 - `TokenTracker` 持久化到 `workspace/token_usage.json`，支持 resume 续算、`by_agent` 拆分、调用前 `check_budget()`、`usage_missing` 标记
 - 事件日志增加 `event_id`、`timestamp`、`run_id`、`duration_ms`；CLI 新增 `repopilot status <run_id>`
 - `SubprocessExecutor` 构造子进程环境时移除全部 `REPOPILOT_*` 变量，避免模型密钥泄露给生成代码
+
+## 15. Revision 增量修订模式
+
+在已有交付项目上做增量修改，不推倒重写主流程，复用 Send、审批、门禁、Checkpointer、Manifest、Trace 与 Token 预算。
+
+### 15.1 入口与范围判断
+
+- 独立入口：`repopilot revise <run_id> "<修改需求>" [--auto-approve]`；`resume` 只用于恢复主流程审批中断，不作为修改入口。
+- Manager 读取 Project Context Loader 汇总的项目事实（原需求、模块、架构、契约摘要、门禁、文件清单、历史修订），输出结构化 `RevisionPlan`。
+- `scope` 四类：
+  - `frontend`：只影响页面/交互/样式或已有接口调用方式；
+  - `backend`：只影响后端内部逻辑，契约不变；
+  - `both`：前后端逻辑均变化但契约字段不变；
+  - `architect`：涉及数据库模型、API 路径/参数/响应字段/鉴权等，需要 Architect 先修订契约。
+- 代码规则兜底（`normalize_revision_plan`）：`contract_change` / `database_change` 强制升级 `architect`；`affected_files` 只保留项目中真实存在的文件；`affected_files` 含 `contract/`、`risk_level=high` 或 `confidence<0.6` 升级 `architect`；`required_agents` 按最终 scope 推导。
+
+### 15.2 隔离工作区与版本链
+
+- 修订前校验原项目已完成且门禁全绿（`validate_revision_project`）。
+- 在 `workspaces/<run_id>--<revision_id>/` 创建隔离副本：复制 `contract/`、`manifests/`、`frontend/`、`backend/`、`run_meta.json`、`plan.json`，忽略 `node_modules`、`dist`、`__pycache__`、`.db` 等本地产物。
+- 修订工作区初始化 git baseline 提交，并为前后端重建 `attempt=0` 的 baseline manifest；未参与修改的一侧在门禁中按 `attempt=0` 做完整回归校验。
+- 修订成功验收后，把 `contract/`、`manifests/`、`frontend/`、`backend/` 同步回原项目（保留原工作区 `node_modules`/`dist` 等），更新根 `gate_result.json`，写入 `revisions.json`（`current_revision` 与修订记录）和 `revisions/<revision_id>/`（计划、门禁结果、Diff、记录），并提交原工作区 git。
+- 合并前校验 `base_revision == current_revision`，冲突时拒绝合并；修订失败/拒绝时保留修订工作区（含 Diff、日志、记录），原项目保持不变。
+
+### 15.3 修订图与门禁
+
+- 独立修订图 `graph/revision.py`：`revision_manager →（按 scope 路由）`
+  - `frontend` / `backend` / `both`：只 Send 对应 Worker，复用修订提示词与 `write_prefixes` 写入隔离；
+  - `architect`：`architect_revise → approve_contract → Send 前后端`，契约版本递增（`v1-xxxx → v2-yyyy`），必须重新契约审批；
+  - 汇合到 `gate`，通过后进入 `approve_delivery`。
+- Worker 的 `AgentPayload.task_id` 使用 `<target>.revise`，payload 携带 `revision_plan`，其余契约哈希与 artifact_refs 校验沿用主图协议。
+- 门禁只重试 active 且未超限的一侧；未参与修改一侧回归失败直接失败（`*_regression_failed`），不重试；保留单侧重试上限、全局轮次上限与契约哈希冻结校验。
+- 修订完成后统一产出 `revision_record.json`、`revision_plan.json`、`diff.patch` 与 `gate_result.json`。
+
+### 15.4 测试场景
+
+- A：frontend-only，只跑 Frontend，Backend 与契约不变，Backend 走 baseline manifest 回归。
+- B：backend-only，只跑 Backend，Frontend 与契约不变。
+- C：both/architect，`contract_change` 强制 architect、契约版本递增与重新审批、契约拒绝不改原项目。
+- D：连续两次修订基于最新版本，`revisions.json` 关系正确，`base_revision` 冲突拒绝合并。
+- E：门禁失败/审批拒绝保留修订工作区证据（Diff/记录/日志），原项目不变。

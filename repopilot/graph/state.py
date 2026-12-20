@@ -42,3 +42,13 @@ class RepoPilotState(TypedDict, total=False):
     token_usage: dict[str, Any] | None
     status: str  # running | done | failed | rejected
     failure_reason: str | None
+
+    # Revision（增量修订）模式
+    project_run_id: str | None
+    revision_id: str | None
+    base_revision: str | None
+    user_request: str | None
+    revision_plan: dict[str, Any] | None
+    revision_scope: str | None
+    active_frontend: bool
+    active_backend: bool

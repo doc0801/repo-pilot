@@ -17,6 +17,7 @@ from repopilot.schemas.protocol import (
     ArtifactRef,
     GateFeedback,
 )
+from repopilot.schemas.revision import RevisionPlan, RevisionRecord
 
 __all__ = [
     "AgentPayload",
@@ -33,5 +34,7 @@ __all__ = [
     "PageSpec",
     "QueryParamSpec",
     "RequirementSpec",
+    "RevisionPlan",
+    "RevisionRecord",
     "SchemaSpec",
 ]
