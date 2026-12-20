@@ -13,7 +13,7 @@
 | 对象 | 职责 | 技术栈 |
 | --- | --- | --- |
 | RepoPilot 平台 | 接收需求、调度 Agent、管理 Skills、保存任务状态、输出执行事件 | Python、LangGraph、FastAPI、Pydantic v2、SQLite（后续 PostgreSQL） |
-| 生成的软件 | 由 Agent 实际生成并交付的业务应用 | Vue3 + Vite + Element Plus、FastAPI、SQLAlchemy、MySQL、JWT、Pytest、Docker Compose |
+| 生成的软件 | 由 Agent 实际生成并交付的业务应用 | Vue3 + Vite + Element Plus；后端默认 FastAPI + SQLAlchemy，可选 Spring Boot + MyBatis-Plus；MySQL、JWT、Pytest / JUnit 5、Docker Compose |
 
 硬规则：
 
@@ -156,8 +156,8 @@ repo-pilot/
 | 服务与校验 | FastAPI、Pydantic v2 |
 | 持久化 | SQLite（平台）→ PostgreSQL（并发需求出现后） |
 | 契约 | OpenAPI 3.1 JSON |
-| 目标软件 | Vue3 + Vite + Element Plus、FastAPI、SQLAlchemy、MySQL、JWT |
-| 测试与检查 | Pytest、httpx、ruff、eslint、npm build |
+| 目标软件 | Vue3 + Vite + Element Plus；FastAPI + SQLAlchemy（默认）或 Spring Boot + MyBatis-Plus（可选）；MySQL、JWT |
+| 测试与检查 | Pytest、JUnit 5、Maven、httpx、ruff、eslint、npm build |
 | 隔离与交付 | Docker、Docker Compose、GitPython |
 
 ## 14. 架构增强（M4 之后落地）

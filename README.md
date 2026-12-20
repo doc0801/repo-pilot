@@ -219,7 +219,7 @@ workspaces/           # 每次 run 的产物目录（已 git 忽略）
 
 ## 限制
 
-- 首版仅支持 Vue3 + FastAPI，目标为中小型 CRUD Web 应用。
+- 目标软件默认 Vue3 + Element Plus + FastAPI，可选 Spring Boot 后端；面向中小型 CRUD Web 应用，不支持多语言多框架混用。
 - 门禁由确定性检查承担（pytest / 契约 diff / 前端构建 / 接口覆盖），未单独实现 Tester / Reviewer Agent。
 - 不做生产部署、多语言多框架、复杂权限与报表。
 - 生成代码在独立工作区与 Docker 沙箱中执行；审批点仅覆盖契约确认与交付确认；subprocess 模式仅建议在可信开发环境显式开启。
