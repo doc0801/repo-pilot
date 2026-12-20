@@ -18,6 +18,7 @@ from repopilot.events.logger import EventLogger
 from repopilot.gates.backend import GateResult
 from repopilot.gates.frontend import FrontendGateResult
 from repopilot.llm import build_chat_model
+from repopilot.project_config import build_project_config, write_project_config
 from repopilot.revision.service import run_revision
 from repopilot.runner import (
     build_runtime,
@@ -52,17 +53,24 @@ def version() -> None:
 def run(
     requirement: str = typer.Argument(..., help="自然语言软件需求"),
     auto_approve: bool = typer.Option(False, "--auto-approve", help="跳过契约确认与交付确认"),
+    backend_stack: str = typer.Option(
+        "",
+        "--backend-stack",
+        help="目标后端技术栈: fastapi | springboot（默认读取 REPOPILOT_BACKEND_STACK，缺省 fastapi）",
+    ),
 ) -> None:
     """执行一次生成流程：需求 → 计划 → 契约 → 前后端并行生成 → 门禁 → 交付。"""
     settings = Settings()
     try:
+        project_config = build_project_config(backend_stack or settings.backend_stack)
         ensure_sandbox_allowed(settings)
         model = build_chat_model(settings)
-    except RuntimeError as exc:
+    except (RuntimeError, ValueError) as exc:
         console.print(f"[red]{exc}[/]")
         raise typer.Exit(code=1) from None
 
     workspace = create_run_workspace(settings.workspace_root, requirement)
+    write_project_config(workspace, project_config)
     logger = EventLogger(workspace / "events.jsonl", run_id=workspace.name)
     logger.emit(
         "cli",
@@ -70,6 +78,7 @@ def run(
         requirement=requirement,
         workspace=str(workspace),
         sandbox=settings.sandbox_mode,
+        backend_stack=project_config.backend.stack,
     )
 
     checkpointer = create_checkpointer(settings.db_url)
@@ -79,6 +88,7 @@ def run(
     initial_state = {
         "requirement": requirement,
         "run_id": workspace.name,
+        "project_config": project_config.model_dump(),
         "frontend_attempts": 0,
         "backend_attempts": 0,
         "attempts": 0,
@@ -202,13 +212,19 @@ def eval_cmd(
     limit: int | None = typer.Option(
         None, "--limit", help="只运行前 N 条任务"
     ),
+    backend_stack: str = typer.Option(
+        "",
+        "--backend-stack",
+        help="目标后端技术栈: fastapi | springboot（默认读取 REPOPILOT_BACKEND_STACK，缺省 fastapi）",
+    ),
 ) -> None:
     """在固定评测集上运行完整流水线，输出成功率、修复轮数与 Token 统计。"""
     settings = Settings()
     try:
+        project_config = build_project_config(backend_stack or settings.backend_stack)
         ensure_sandbox_allowed(settings)
         model = build_chat_model(settings)
-    except RuntimeError as exc:
+    except (RuntimeError, ValueError) as exc:
         console.print(f"[red]{exc}[/]")
         raise typer.Exit(code=1) from None
 
@@ -220,6 +236,7 @@ def eval_cmd(
             task_ids=task or None,
             limit=limit,
             model=model,
+            backend_stack=project_config.backend.stack,
         )
     except (ValueError, TypeError) as exc:
         console.print(f"[red]评测参数错误:[/] {exc}")
@@ -252,6 +269,7 @@ def status(run_id: str = typer.Argument(..., help="要查看的 run_id（workspa
         ("状态", str(info.get("status"))),
         ("失败原因", str(info.get("failure_reason") or "-")),
         ("门禁轮次", str(info.get("attempts", 0))),
+        ("后端技术栈", str(info.get("backend_stack") or "fastapi")),
         ("契约版本", str(info.get("contract_version") or "-")),
         ("待审批", str(info.get("pending_approval") or "无")),
         ("下一节点", ", ".join(info.get("next_nodes") or []) or "-"),
@@ -273,7 +291,7 @@ def status(run_id: str = typer.Argument(..., help="要查看的 run_id（workspa
         (
             "后端门禁",
             (
-                f"passed={backend.get('passed')} pytest_ok={backend.get('pytest_ok')} "
+                f"passed={backend.get('passed')} test_ok={backend.get('pytest_ok')} "
                 f"contract_ok={backend.get('contract_ok')}"
             ),
         ),
@@ -415,8 +433,9 @@ def _ask_approval(payload: dict) -> dict:
             f"接口覆盖={'通过' if frontend.get('api_ok') else '未通过'}"
         )
         console.print(
-            f"后端: pytest={'通过' if backend.get('pytest_ok') else '未通过'} "
-            f"契约一致性={'通过' if backend.get('contract_ok') else '未通过'}"
+            f"后端测试: {'通过' if backend.get('pytest_ok') else '未通过'} "
+            f"契约一致性: {'通过' if backend.get('contract_ok') else '未通过'}"
+            f"（技术栈: {payload.get('backend_stack') or '-'}）"
         )
         console.print(f"尝试轮次: {payload.get('attempts', 0)}")
         approved = typer.confirm("是否批准交付？", default=True)
@@ -457,7 +476,7 @@ def _abort_on_error(settings: Settings, logger: EventLogger, exc: Exception) -> 
     console.print(f"[red]执行失败:[/] {exc}")
     if not settings.model_base_url:
         console.print(
-            "[yellow]提示:[/] REPOPILOT_MODEL_BASE_URL 为空，请求会发往官方 OpenAI 地址；"
+            "[yellow]提示:[/] 当前模型配置的 BASE_URL 为空，请求会发往官方 OpenAI 地址；"
             "使用其他服务商时请填写其 OpenAI 兼容地址"
         )
     raise typer.Exit(code=1) from None
@@ -486,6 +505,8 @@ def _print_summary(summary: dict, settings: Settings) -> None:
         _print_plan(plan)
     if architecture is not None:
         _print_architecture(architecture)
+    if summary.get("backend_stack"):
+        console.print(f"\n[bold]后端技术栈[/] {summary['backend_stack']}")
     if fg is not None and bg is not None:
         _print_gates(fg, bg, attempts)
     token_line = (
@@ -651,7 +672,7 @@ def _print_gates(fg: FrontendGateResult, bg: GateResult, attempts: int) -> None:
     console.print(f"  尝试轮次: {attempts}")
     console.print(f"  前端构建: {'通过' if fg.build_ok else '未通过'}")
     console.print(f"  前端接口覆盖: {'通过' if fg.api_ok else '未通过'}")
-    console.print(f"  后端 pytest: {'通过' if bg.pytest_ok else '未通过'}")
+    console.print(f"  后端测试: {'通过' if bg.pytest_ok else '未通过'}")
     console.print(f"  后端契约一致性: {'通过' if bg.contract_ok else '未通过'}")
 
     if fg.api_problems:
@@ -666,7 +687,7 @@ def _print_gates(fg: FrontendGateResult, bg: GateResult, attempts: int) -> None:
         for problem in bg.contract_problems[:15]:
             console.print(f"  - {problem}")
     if not bg.pytest_ok and bg.pytest_output:
-        console.print("[yellow]后端 pytest 输出（尾部）:[/]")
+        console.print("[yellow]后端测试输出（尾部）:[/]")
         console.print(bg.pytest_output[-1500:])
 
 

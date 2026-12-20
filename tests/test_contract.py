@@ -172,3 +172,57 @@ def test_diff_reports_mismatch():
 
     assert any("类型不一致" in p for p in problems)
     assert any("缺少路径" in p for p in problems)
+
+
+def test_diff_ignores_numeric_format_and_springdoc_nullable_style():
+    import json
+
+    contract = compile_openapi(_sample_arch())
+    actual = json.loads(json.dumps(contract))
+
+    def convert(node):
+        if isinstance(node, dict):
+            if "anyOf" in node:
+                non_null = [
+                    item
+                    for item in node["anyOf"]
+                    if not (isinstance(item, dict) and item.get("type") == "null")
+                ]
+                if len(non_null) == 1 and isinstance(non_null[0], dict):
+                    inner = dict(non_null[0])
+                    inner["nullable"] = True
+                    node.clear()
+                    node.update(inner)
+            if node.get("type") == "integer":
+                node["format"] = "int64"
+            for value in list(node.values()):
+                convert(value)
+        elif isinstance(node, list):
+            for item in node:
+                convert(item)
+
+    convert(actual)
+    assert diff_openapi(contract, actual) == []
+
+
+def test_diff_accepts_wildcard_content_type():
+    import json
+
+    contract = compile_openapi(_sample_arch())
+    actual = json.loads(json.dumps(contract))
+
+    def to_wildcard(node):
+        if isinstance(node, dict):
+            for key in list(node.keys()):
+                if key == "content" and isinstance(node[key], dict):
+                    node[key] = {
+                        ("*/*" if media == "application/json" else media): value
+                        for media, value in node[key].items()
+                    }
+                to_wildcard(node[key])
+        elif isinstance(node, list):
+            for item in node:
+                to_wildcard(item)
+
+    to_wildcard(actual)
+    assert diff_openapi(contract, actual) == []

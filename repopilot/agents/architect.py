@@ -8,15 +8,14 @@ from pathlib import Path
 
 from repopilot.agents.base import BaseAgent
 from repopilot.gates.contract import compile_openapi, validate_architecture
+from repopilot.project_config import backend_stack_of, coerce_project_config
 from repopilot.schemas.architecture import ArchitectOutput
 from repopilot.schemas.plan import DevPlan
 from repopilot.schemas.revision import RevisionPlan
 
-SYSTEM_PROMPT = """你是 RepoPilot 的 Architect Agent，负责根据 Manager 的开发计划输出完整的架构设计：数据模型、API 契约（schemas + endpoints）和前端页面清单。
+_STACK_LINE = "目标软件固定技术栈：FastAPI + SQLAlchemy + SQLite（开发）/ MySQL（交付）+ JWT；前端 Vue3 + Element Plus。"
 
-目标软件固定技术栈：FastAPI + SQLAlchemy + SQLite（开发）/ MySQL（交付）+ JWT；前端 Vue3 + Element Plus。
-
-设计要求：
+_ARCHITECT_RULES = """设计要求：
 1. entities 定义数据库实体：name 用 PascalCase 类名，table_name 用 snake_case 表名；字段类型只能用 string/integer/number/boolean/datetime/date/text（数据库字段不要用 array）。
 2. schemas 定义所有 API 请求/响应结构（如 XxxCreate、XxxUpdate、XxxOut、XxxListResponse、LoginRequest、LoginResponse）。列表响应用包含 items（type=array，items_type 填对应 Out schema 名）、total、page、page_size 的 schema。响应 schema 的字段全部 required=true，且不要输出 password_hash 等敏感字段。
 3. endpoints 定义所有接口：路径以 /api 开头；路径参数用 {id} 形式；分页/筛选参数放 query_params；请求体/响应体通过 request_schema/response_schema 引用 schemas 或 entities 中的名字，没有则填 null；状态码按实际填写（默认 200）。
@@ -26,6 +25,37 @@ SYSTEM_PROMPT = """你是 RepoPilot 的 Architect Agent，负责根据 Manager �
 7. frontend_pages 列出前端页面（名称、路由、说明、用到的接口）。
 """
 
+SYSTEM_PROMPT = (
+    "你是 RepoPilot 的 Architect Agent，负责根据 Manager 的开发计划输出完整的架构设计："
+    "数据模型、API 契约（schemas + endpoints）和前端页面清单。\n\n"
+    + _STACK_LINE
+    + "\n\n"
+    + _ARCHITECT_RULES
+)
+
+
+def build_architect_system_prompt(project_config=None) -> str:
+    if backend_stack_of(project_config) != "springboot":
+        return SYSTEM_PROMPT
+    config = coerce_project_config(project_config)
+    backend = config.backend
+    frontend = config.frontend
+    stack_line = (
+        f"目标软件固定技术栈：{backend.language} {backend.java_version} + "
+        f"{backend.framework} {backend.framework_version} + {backend.orm} {backend.orm_version} + "
+        f"{backend.build_tool} + {config.database.runtime}（测试 {config.database.test}）+ JWT；"
+        f"前端 {frontend.language} + {frontend.framework} + {frontend.ui_library}。"
+        "后端类型映射：integer→Long、number→BigDecimal、boolean→Boolean、datetime→LocalDateTime、"
+        "date→LocalDate、text→String；API 契约保持语言无关。"
+    )
+    return (
+        "你是 RepoPilot 的 Architect Agent，负责根据 Manager 的开发计划输出完整的架构设计："
+        "数据模型、API 契约（schemas + endpoints）和前端页面清单。\n\n"
+        + stack_line
+        + "\n\n"
+        + _ARCHITECT_RULES
+    )
+
 
 class ArchitectAgent(BaseAgent):
     name = "architect"
@@ -34,11 +64,16 @@ class ArchitectAgent(BaseAgent):
         super().__init__(model, logger, tracker)
         self.workspace = Path(workspace)
 
-    def design(self, plan: DevPlan, feedback: str | None = None) -> tuple[ArchitectOutput, dict]:
-        self._emit("design_start")
+    def design(
+        self,
+        plan: DevPlan,
+        feedback: str | None = None,
+        project_config=None,
+    ) -> tuple[ArchitectOutput, dict]:
+        self._emit("design_start", backend_stack=backend_stack_of(project_config))
         structured = self.model.with_structured_output(ArchitectOutput, include_raw=True)
         base_messages = self.context_builder.build_architect_messages(
-            SYSTEM_PROMPT, plan, feedback=feedback
+            build_architect_system_prompt(project_config), plan, feedback=feedback
         )
 
         problems: list[str] = []
@@ -101,16 +136,18 @@ class ArchitectAgent(BaseAgent):
         current_contract: dict,
         revision_plan: RevisionPlan,
         feedback: str | None = None,
+        project_config=None,
     ) -> tuple[ArchitectOutput, dict]:
         """修订模式：在现有架构基础上增量更新，输出完整的新架构与契约。"""
         self._emit(
             "revision_design_start",
             scope=revision_plan.scope,
             user_request=revision_plan.user_request,
+            backend_stack=backend_stack_of(project_config),
         )
         structured = self.model.with_structured_output(ArchitectOutput, include_raw=True)
         base_messages = self.context_builder.build_revision_architect_messages(
-            SYSTEM_PROMPT,
+            build_architect_system_prompt(project_config),
             plan,
             current_architecture,
             current_contract,

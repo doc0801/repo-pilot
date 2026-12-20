@@ -16,6 +16,8 @@ from repopilot.events.logger import EventLogger
 from repopilot.gates.backend import BackendGate
 from repopilot.gates.frontend import FrontendGate
 from repopilot.graph.revision import build_revision_graph
+from repopilot.llm import resolve_agent_models
+from repopilot.project_config import load_project_config
 from repopilot.revision.context import load_project_context, validate_revision_project
 from repopilot.revision.workspace import (
     accept_revision,
@@ -57,17 +59,21 @@ def build_revision_runtime(
     )
     frontend_registry = build_default_registry(workspace, write_prefixes=("frontend",))
     backend_registry = build_default_registry(workspace, write_prefixes=("backend",))
-    manager = ManagerAgent(model, logger, tracker=tracker)
-    architect = ArchitectAgent(model, workspace, logger, tracker=tracker)
-    frontend = FrontendAgent(model, frontend_registry, logger, tracker=tracker)
-    backend = BackendAgent(model, backend_registry, logger, tracker=tracker)
+    models = resolve_agent_models(settings, model)
+    manager = ManagerAgent(models["manager"], logger, tracker=tracker)
+    architect = ArchitectAgent(models["architect"], workspace, logger, tracker=tracker)
+    frontend = FrontendAgent(models["frontend"], frontend_registry, logger, tracker=tracker)
+    backend = BackendAgent(models["backend"], backend_registry, logger, tracker=tracker)
+    project_config = load_project_config(workspace)
     frontend_gate = FrontendGate(
         workspace,
         logger=logger,
         executor=executor,
         npm_registry=settings.npm_registry,
     )
-    backend_gate = BackendGate(workspace, logger=logger, executor=executor)
+    backend_gate = BackendGate(
+        workspace, logger=logger, executor=executor, project_config=project_config
+    )
     graph = build_revision_graph(
         manager,
         architect,
@@ -102,6 +108,8 @@ def build_revision_initial_state(
         "revision_id": revision_id,
         "base_revision": base_revision,
         "user_request": user_request,
+        "project_config": project_context.get("project_config")
+        or load_project_config(revision_workspace).model_dump(),
         "plan": project_context.get("plan"),
         "architecture": project_context.get("architecture"),
         "contract": project_context.get("contract"),
@@ -284,6 +292,7 @@ def run_revision(
     )
     base_sha = baseline_commit(revision_workspace)
 
+    project_config = load_project_config(revision_workspace)
     logger = EventLogger(revision_workspace / "events.jsonl", run_id=revision_workspace.name)
     logger.emit(
         "cli",
@@ -291,6 +300,7 @@ def run_revision(
         project_run_id=run_id,
         revision_id=revision_id,
         base_revision=base_revision,
+        backend_stack=project_config.backend.stack,
         user_request=user_request,
         workspace=str(revision_workspace),
         sandbox=settings.sandbox_mode,

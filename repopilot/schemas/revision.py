@@ -35,6 +35,9 @@ class RevisionPlan(BaseModel):
     base_revision: str = Field(default="initial", description="本次修订依赖的项目版本")
     change_summary: str = Field(default="", description="一句话修改摘要")
     confidence: float = Field(default=0.8, ge=0.0, le=1.0)
+    stack_change_required: bool = Field(
+        default=False, description="用户是否要求更换目标软件技术栈（修订模式不支持）"
+    )
 
 
 class RevisionRecord(BaseModel):

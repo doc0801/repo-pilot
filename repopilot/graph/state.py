@@ -13,6 +13,7 @@ from repopilot.gates.frontend import FrontendGateResult
 class RepoPilotState(TypedDict, total=False):
     requirement: str
     run_id: str
+    project_config: dict[str, Any] | None
     plan: dict[str, Any] | None
     architecture: dict[str, Any] | None
     contract: dict[str, Any] | None

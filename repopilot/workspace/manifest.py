@@ -8,7 +8,7 @@ from pathlib import Path
 
 from repopilot.schemas.protocol import ArtifactManifest, ArtifactRef
 
-IGNORED_DIRS = {".git", "node_modules", "dist", "__pycache__", ".pytest_cache", ".venv"}
+IGNORED_DIRS = {".git", "node_modules", "dist", "target", "__pycache__", ".pytest_cache", ".venv"}
 IGNORED_SUFFIXES = {".pyc", ".pyo", ".db", ".sqlite3"}
 
 

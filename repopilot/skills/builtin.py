@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 
 from repopilot.skills.registry import Skill, SkillError, SkillLevel, SkillRegistry
 
-IGNORED_DIRS = {".git", "node_modules", "__pycache__", ".venv", "dist", ".pytest_cache"}
+IGNORED_DIRS = {".git", "node_modules", "__pycache__", ".venv", "dist", "target", ".pytest_cache"}
 MAX_READ_CHARS = 12000
 MAX_WRITE_CHARS = 200000
 

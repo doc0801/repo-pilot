@@ -334,6 +334,39 @@ def _initial_state(env: dict, canonical: Path, *, user_request: str, auto_approv
     )
 
 
+def test_revision_rejects_stack_change_request(tmp_path):
+    root = tmp_path / "workspaces"
+    canonical = _seed_project(root)
+    plan = RevisionPlan(
+        scope="architect",
+        user_request="把后端技术栈换成 Go",
+        reason="技术栈迁移",
+        stack_change_required=True,
+    )
+    env = _build_revision_env(root, canonical, revision_plan=plan)
+    fg = _RecordingGate([_frontend_pass()])
+    bg = _RecordingGate([_backend_pass()])
+    graph = build_revision_graph(
+        env["manager"],
+        env["architect"],
+        env["frontend"],
+        env["backend"],
+        fg,
+        bg,
+        env["project_context"],
+        max_attempts=3,
+    )
+    result = graph.invoke(
+        _initial_state(env, canonical, user_request="把后端技术栈换成 Go", auto_approve=True)
+    )
+
+    assert result["status"] == "failed"
+    assert result["failure_reason"] == "stack_change_unsupported"
+    assert env["architect_model"].invocations == 0
+    assert fg.calls == []
+    assert bg.calls == []
+
+
 def test_revision_frontend_only(tmp_path):
     root = tmp_path / "workspaces"
     canonical = _seed_project(root)

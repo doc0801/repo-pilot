@@ -21,6 +21,7 @@ from repopilot.agents.manager import ManagerAgent
 from repopilot.gates.backend import BackendGate
 from repopilot.gates.frontend import FrontendGate
 from repopilot.graph.state import RepoPilotState
+from repopilot.project_config import backend_stack_of, load_project_config
 from repopilot.schemas.architecture import ArchitectOutput
 from repopilot.schemas.plan import DevPlan
 from repopilot.schemas.protocol import AgentPayload, ApprovalDecision, ArtifactRef, GateFeedback
@@ -91,6 +92,12 @@ def build_graph(
         if contract_hash and envelope.artifact_refs[0].sha256 != contract_hash:
             raise ValueError("AgentPayload 契约引用与 payload 哈希不一致")
 
+    def _project_config(state: RepoPilotState) -> dict:
+        config = state.get("project_config")
+        if config:
+            return config
+        return load_project_config(workspace).model_dump()
+
     def _contract_ref(state: RepoPilotState) -> ArtifactRef:
         contract_path = workspace / "contract" / "openapi.json"
         size = contract_path.stat().st_size if contract_path.is_file() else 0
@@ -112,6 +119,7 @@ def build_graph(
             "contract": state["contract"],
             "architecture": state["architecture"],
             "plan": state["plan"],
+            "project_config": _project_config(state),
             "contract_version": state.get("contract_version"),
             "contract_hash": state.get("contract_hash"),
         }
@@ -132,15 +140,18 @@ def build_graph(
         return envelope.model_dump()
 
     def manager_node(state: RepoPilotState) -> dict:
-        plan = manager.plan(state["requirement"])
-        return {"plan": plan.model_dump()}
+        config = _project_config(state)
+        plan = manager.plan(state["requirement"], project_config=config)
+        return {"plan": plan.model_dump(), "project_config": config}
 
     def architect_node(state: RepoPilotState) -> dict:
         attempts = state.get("architect_attempts", 0) + 1
+        config = _project_config(state)
         try:
             architecture, contract = architect.design(
                 DevPlan.model_validate(state["plan"]),
                 feedback=state.get("architect_error"),
+                project_config=config,
             )
         except ValueError as exc:
             _emit("architect", "design_failed", attempt=attempts, error=str(exc))
@@ -292,6 +303,7 @@ def build_graph(
             ArchitectOutput.model_validate(data["architecture"]),
             data["contract"],
             feedback=_feedback_from_payload(data),
+            project_config=data.get("project_config"),
         )
         manifest = build_manifest(
             workspace,
@@ -424,6 +436,7 @@ def build_graph(
             "type": "delivery_approval",
             "approval_id": approval_id,
             "run_id": state.get("run_id", ""),
+            "backend_stack": backend_stack_of(state.get("project_config")),
             "workspace": str(workspace),
             "contract_version": state.get("contract_version"),
             "frontend": {

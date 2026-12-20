@@ -20,6 +20,8 @@
 - **可度量与可追踪**：内置固定评测集与 `repopilot eval`，输出交付成功率、修复轮数与 Token 统计；Token 用量持久化，支持 `status` 状态查询与 `trace` 链路时间线/失败定位；Skill 调用记录权限级别与耗时审计事件。
 - **幂等与健壮性**：审批事件基于确定性 `approval_id` 去重；Manager/Architect 结构化输出解析失败自动重试；审批恢复前校验 run_id、契约哈希与 manifest 一致性。
 - **增量修订（Revision）**：对已交付项目执行 `repopilot revise <run_id> "修改需求"`；Manager 基于项目事实输出结构化 `RevisionPlan`（frontend / backend / both / architect），在隔离工作区 `workspaces/<run_id>--<revision_id>/` 内增量修改，双门禁回归通过后合并回原项目并写入 `revisions.json`；失败或拒绝不改动原项目。
+- **多后端技术栈**：统一 `ProjectConfig` 记录目标软件技术栈；默认 `fastapi`，可用 `--backend-stack springboot` 或 `REPOPILOT_BACKEND_STACK=springboot` 切换为 Java 17 + Spring Boot + MyBatis-Plus + Maven 后端；前端仍只依赖 OpenAPI 契约。
+- **Spring Boot 门禁**：Docker 内离线执行 `mvn test` / `mvn package`，通过临时探针测试使用 springdoc 导出 OpenAPI 并与契约逐字段 diff，校验 MySQL 运行时配置与 H2 测试配置。
 
 ## 工作原理
 
@@ -59,7 +61,8 @@ pip install -e ".[dev]"
 
 # 配置模型与环境变量
 cp .env.example .env
-# 编辑 .env：至少填写 REPOPILOT_MODEL_API_KEY / REPOPILOT_MODEL_NAME / REPOPILOT_MODEL_BASE_URL
+# 编辑 .env：至少填写第 1 组模型 REPOPILOT_MODEL_1_API_KEY / REPOPILOT_MODEL_1_NAME / REPOPILOT_MODEL_1_BASE_URL
+# 支持预留 4 组候选模型，用 REPOPILOT_ACTIVE_MODEL=1..4 切换当前生效的一组；旧版单模型键仍兼容
 # 国内网络使用 Docker 时，可设置 REPOPILOT_SANDBOX_IMAGE_REGISTRY=docker.m.daocloud.io
 ```
 
@@ -69,6 +72,9 @@ repopilot run "做一个学生信息管理系统，包含登录、学生增删�
 
 # 跳过人工审批（自动化 / 评测）
 repopilot run "做一个图书管理系统，包含图书的增删改查、分页和按书名搜索" --auto-approve
+
+# 使用 Spring Boot 后端技术栈（默认仍为 fastapi）
+repopilot run "做一个学生信息管理系统，包含登录、学生增删改查、分页和按姓名搜索" --backend-stack springboot --auto-approve
 
 # 审批点被中止或进程退出后，从 SQLite Checkpointer 恢复
 repopilot resume <run_id>
@@ -98,6 +104,7 @@ repopilot eval --task book-management
 workspaces/<run-id>/
 ├── .gitignore
 ├── run_meta.json             # run_id、原始需求、创建时间
+├── project_config.json       # 目标软件技术栈配置（frontend/backend/database/api）
 ├── plan.json                 # Manager 输出的结构化开发计划
 ├── token_usage.json          # 累计 Token 用量（含 by_agent，resume 续算）
 ├── contract/
@@ -160,6 +167,14 @@ workspaces/<run-id>/
 
 汇总：成功率 1/1（100%），平均修复轮数 1.0，总 Token 488,544。完整结果保存在 `evals/results/latest.json`，运行 `repopilot eval` 可补齐其余任务。
 
+Spring Boot 技术栈真实运行验证（模型 `deepseek-flash`，Docker 沙箱，需求：学生信息管理系统，含登录、学生增删改查、分页和按姓名搜索）：
+
+| 后端栈 | 是否交付 | 修复轮数 | 前端构建 | 接口覆盖 | Maven 测试 | Maven 打包 | 契约一致 | Token |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| springboot | 是 | 1 | 通过 | 通过 | 通过 | 通过（生成可执行 jar） | 通过（springdoc 导出 + diff） | 891598 |
+
+说明：首轮门禁发现生成代码对非法 JWT 未返回 401 导致 1 个测试失败，Backend Agent 按结构化反馈修复后第 2 轮通过；本次运行共 34 次模型调用。
+
 ## 项目结构
 
 ```text
@@ -174,12 +189,13 @@ repopilot/
 ├── llm.py            # OpenAI 兼容模型接入
 ├── status.py         # 运行状态查询
 ├── trace.py          # 链路时间线与失败定位摘要
+├── project_config.py # ProjectConfig、STACK_SPECS（版本常量）、读写与摘要
 ├── graph/            # LangGraph 主图、修订图、State、条件边、并行分发、审批节点
-├── agents/           # manager / architect / frontend / backend / context_builder
+├── agents/           # manager / architect / frontend / backend / springboot_prompt / context_builder
 ├── revision/         # Project Context Loader、隔离修订工作区、版本记录与合并回写、编排服务
 ├── schemas/          # 节点 I/O 模型 + protocol.py + revision.py（RevisionPlan/RevisionRecord）
 ├── skills/           # Skills Registry 与内置文件/搜索能力
-├── gates/            # 契约 diff、前端门禁、后端门禁（结构化 GateFeedback）
+├── gates/            # 契约 diff、前端门禁、后端门禁 facade（backend_fastapi / backend_springboot）
 ├── sandbox/          # subprocess / Docker 执行器（环境变量脱敏）
 ├── workspace/        # 工作区、git 提交、run_meta、manifest
 └── events/           # 结构化事件日志
@@ -199,6 +215,7 @@ workspaces/           # 每次 run 的产物目录（已 git 忽略）
 - [x] M4 可信：评测集、成本统计、文档与演示
 - [x] 架构优化：协议统一、上下文与成本控制、trace/审计、审批幂等、subprocess 安全开关
 - [x] Revision 增量修订：结构化 RevisionPlan、隔离修订工作区、契约版本递增与重新审批、双门禁回归、验收后合并与 `revisions.json` 版本链
+- [x] Spring Boot 技术栈：ProjectConfig、Spring Boot + MyBatis-Plus 生成规范、Maven 离线沙箱、springdoc 契约导出与 Maven 门禁（默认仍为 FastAPI，不破坏旧流程）
 
 ## 限制
 
@@ -208,6 +225,7 @@ workspaces/           # 每次 run 的产物目录（已 git 忽略）
 - 生成代码在独立工作区与 Docker 沙箱中执行；审批点仅覆盖契约确认与交付确认；subprocess 模式仅建议在可信开发环境显式开启。
 - 评测集共 4 条任务，当前真实评测只完成了 `student-management` 1 条；TaskManager 仅保留设计说明，未实现。
 - Revision 每次只合并一个修订，合并前校验 `base_revision` 防止静默覆盖；不做并发分支合并、长期聊天记忆与向量库检索。
+- Spring Boot 门禁使用预热的 `repopilot-sandbox-java` Docker 镜像离线执行 Maven（`mvn -o`；首次使用会自动构建镜像，构建阶段需要网络下载依赖）；测试容器保留默认网络接口（MyBatis-Plus 3.5.7 在 `--network none` 下初始化会失败），依赖解析仍为离线。subprocess 模式需本机安装 Maven。运行时配置 MySQL，门禁测试使用 H2（MySQL 兼容模式），不自动启动 MySQL 容器；Revision 中不允许更换技术栈。
 
 ## License
 

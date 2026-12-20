@@ -231,3 +231,38 @@ repo-pilot/
 - C：both/architect，`contract_change` 强制 architect、契约版本递增与重新审批、契约拒绝不改原项目。
 - D：连续两次修订基于最新版本，`revisions.json` 关系正确，`base_revision` 冲突拒绝合并。
 - E：门禁失败/审批拒绝保留修订工作区证据（Diff/记录/日志），原项目不变。
+
+## 16. 多后端技术栈（Spring Boot）
+
+在保留 FastAPI 默认能力与现有 LangGraph / Revision 机制的前提下，增加 Java + Spring Boot 后端技术栈。
+
+### 16.1 ProjectConfig
+
+- `project_config.py` 定义 `ProjectConfig`（frontend/backend/database/api）与 `STACK_SPECS` 版本常量（Spring Boot 3.3.5、Java 17、MyBatis-Plus 3.5.7、springdoc 2.6.0、基础包 `com.example`）。
+- 配置落盘到工作区 `project_config.json`，写入 State 的 `project_config`、Worker payload、Revision 工作区与 `gate_result.json`；旧工作区缺省回退 FastAPI。
+- 解析优先级：CLI `--backend-stack` > `REPOPILOT_BACKEND_STACK` > `fastapi`；Revision 继承原项目配置且禁止更换技术栈（`RevisionPlan.stack_change_required` → `stack_change_unsupported`）。
+
+### 16.2 生成能力
+
+- Manager / Architect Prompt 参数化并注入技术栈摘要；Architect 输出仍为语言无关的 OpenAPI 契约与架构 schema。
+- Frontend 不感知后端语言，继续只依赖契约。
+- Backend 按 `backend.stack` 选择 Prompt：FastAPI 原文保留；Spring Boot 规范位于 `agents/springboot_prompt.py`，覆盖固定目录、依赖版本、MyBatis-Plus、schema.sql、H2 测试配置、JWT/BCrypt 可选安全、统一异常处理以及 springdoc 契约注解要求。
+- 本方案不引入第二套 Markdown Skill 加载器；现有 `skills/` 仍为可执行工具注册表。
+
+### 16.3 沙箱与门禁
+
+- `sandbox/executor.py` 新增 `kind="java"`：基于 `maven:3.9-eclipse-temurin-17` 构建 `repopilot-sandbox-java` 镜像，预热与 Prompt 同版本的 Maven 依赖；门禁在离线模式下运行 `mvn -o`（测试容器保留默认网络接口以规避 MyBatis-Plus 3.5.7 在 `--network none` 下枚举网卡失败，依赖解析仍离线）；`target/` 在 `.gitignore`、manifest、skills 与 Revision 合并中忽略/保留。
+- `gates/backend.py` 保留兼容 facade；FastAPI 实现迁至 `gates/backend_fastapi.py`，新增 `gates/backend_springboot.py`：
+  - manifest 与契约冻结校验沿用原逻辑；
+  - 结构检查：`pom.xml`、`Application.java`、`application.yml`、`application-test.yml`、`schema.sql`、固定依赖版本、鉴权项目的 security starter；
+  - 数据库配置检查：`application.yml` 必须为 MySQL，`application-test.yml` 必须为 H2（MODE=MySQL）；
+  - 契约导出：门禁临时注入探针测试（`@SpringBootTest` + `@ActiveProfiles("test")` + springdoc `OpenAPI` bean），`mvn -o test` 执行后删除探针，读取 `contract/backend-openapi.json` 做 `diff_openapi`；
+  - 测试通过后执行 `mvn -o -DskipTests package` 并校验生成可执行 jar；
+  - 失败码：`MISSING_ARTIFACT`、`DATABASE_CONFIG_INVALID`、`COMPILE_FAILED`、`TEST_FAILED`、`OPENAPI_EXPORT_FAILED`、`CONTRACT_MISMATCH`、`PACKAGE_FAILED` 及原有 manifest/契约冻结失败码。
+- `gates/contract.py` 归一化时忽略数值类型 `int32/int64/float/double` 的 format 差异，兼容 springdoc OpenAPI 3.0 输出。
+- `GateResult` 保留 `pytest_ok`/`pytest_output` 兼容字段并增加 `stack`；CLI/状态/评测展示“后端测试”与技术栈。
+
+### 16.4 测试与验收
+
+- 单元测试覆盖 ProjectConfig 读写/回退/Revision 复制、Prompt 按技术栈选择、主图配置透传、Spring Boot 门禁用假执行器覆盖通过/缺文件/缺安全依赖/数据库配置错误/编译失败/测试失败/契约差异/OpenAPI 导出失败/打包失败/manifest 篡改、Docker Java 命令与镜像、契约格式归一化。
+- 真实端到端验证：构建 Java 沙箱镜像后执行 `repopilot run ... --backend-stack springboot --auto-approve`，要求 Maven 测试/打包通过且契约一致；真实结果再写入 README。

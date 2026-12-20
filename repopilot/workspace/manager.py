@@ -15,6 +15,7 @@ WORKSPACE_GITIGNORE = """\
 # 运行产物与依赖，不纳入工作区 git
 frontend/node_modules/
 frontend/dist/
+backend/target/
 **/__pycache__/
 *.pyc
 .pytest_cache/

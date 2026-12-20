@@ -6,7 +6,7 @@ from repopilot.sandbox import (
     SubprocessExecutor,
     build_executor,
 )
-from repopilot.sandbox.executor import NODE_IMAGE, PY_IMAGE
+from repopilot.sandbox.executor import JAVA_IMAGE, NODE_IMAGE, PY_IMAGE
 
 
 def test_build_executor_modes(tmp_path):
@@ -89,3 +89,40 @@ def test_docker_executor_rejects_outside_workspace(tmp_path):
         executor._build_command(
             ["python", "-c", "print(1)"], tmp_path, network=False, kind="python"
         )
+
+
+def test_docker_executor_java_command_and_dockerfile(tmp_path):
+    workspace = tmp_path.resolve()
+    backend = workspace / "backend"
+    backend.mkdir()
+    executor = DockerExecutor(workspace, docker_bin="docker")
+
+    cmd = executor._build_command(
+        ["mvn", "-o", "test"], backend, network=False, kind="java"
+    )
+    assert JAVA_IMAGE in cmd
+    assert cmd[cmd.index("--memory") + 1] == "2g"
+    assert cmd[cmd.index("--network") + 1] == "none"
+    assert cmd[cmd.index("-w") + 1] == "/workspace/backend"
+    assert "MAVEN_OPTS=-Dmaven.repo.local=/root/.m2/repository" in cmd
+
+    dockerfile = executor._dockerfile("java")
+    assert dockerfile.startswith("FROM maven:3.9-eclipse-temurin-17")
+    assert "spring-boot-starter-parent" in dockerfile
+    assert "mybatis-plus-spring-boot3-starter" in dockerfile
+    assert "springdoc-openapi-starter-webmvc-ui" in dockerfile
+    assert "mvn -B -q package" in dockerfile
+
+    registry_executor = DockerExecutor(workspace, registry="docker.m.daocloud.io/")
+    assert registry_executor._dockerfile("java").startswith(
+        "FROM docker.m.daocloud.io/library/maven:3.9-eclipse-temurin-17"
+    )
+
+
+def test_subprocess_executor_reports_missing_mvn(tmp_path, monkeypatch):
+    monkeypatch.setattr("repopilot.sandbox.executor.shutil.which", lambda name: None)
+    result = SubprocessExecutor().run(
+        ["mvn", "-o", "test"], tmp_path, timeout=10, kind="java"
+    )
+    assert result.returncode == 127
+    assert "未找到 mvn" in result.output

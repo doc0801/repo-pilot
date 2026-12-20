@@ -10,6 +10,7 @@ from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 
 from repopilot.gates.backend import GateResult
 from repopilot.gates.frontend import FrontendGateResult
+from repopilot.project_config import project_config_summary
 from repopilot.schemas.architecture import ArchitectOutput
 from repopilot.schemas.plan import DevPlan
 from repopilot.schemas.protocol import GateFeedback
@@ -191,8 +192,19 @@ class ContextBuilder:
             result.append(message)
         return result
 
-    def build_manager_messages(self, system_prompt: str, requirement: str) -> list[tuple[str, str]]:
-        return [("system", system_prompt), ("human", requirement)]
+    def build_manager_messages(
+        self,
+        system_prompt: str,
+        requirement: str,
+        project_config: dict[str, Any] | None = None,
+    ) -> list[tuple[str, str]]:
+        if project_config is None:
+            return [("system", system_prompt), ("human", requirement)]
+        human = (
+            f"{requirement}\n\n技术栈约束（Project Config，规划时不得更改）：\n"
+            f"{project_config_summary(project_config)}"
+        )
+        return [("system", system_prompt), ("human", human)]
 
     def build_revision_manager_messages(
         self,
@@ -206,6 +218,11 @@ class ContextBuilder:
             f"当前版本: {project_context.get('current_revision', 'initial')}",
             f"原需求: {project_context.get('requirement', '')}",
         ]
+        if project_context.get("project_config"):
+            parts.append(
+                "当前项目技术栈（修订中不可更换）：\n"
+                + project_config_summary(project_context["project_config"])
+            )
         revisions = project_context.get("revisions") or []
         if revisions:
             lines = ["历史修订:"]
@@ -421,7 +438,8 @@ class ContextBuilder:
         if getattr(feedback, "feedback", None) is not None:
             lines.extend(self._structured_header(feedback.feedback))
         if not feedback.pytest_ok:
-            lines.append("【pytest 未通过】")
+            label = "Maven 测试未通过" if getattr(feedback, "stack", "fastapi") == "springboot" else "pytest 未通过"
+            lines.append(f"【{label}】")
             lines.append(feedback.pytest_output or "（无输出）")
         if not feedback.contract_ok:
             lines.append("【契约一致性未通过】")

@@ -211,7 +211,10 @@ def normalize_schema(spec: dict[str, Any], schema: Any, depth: int = 0) -> Any:
     result: dict[str, Any] = {"type": raw_type}
     if nullable:
         result["nullable"] = True
-    if "format" in node:
+    numeric_formats = {"int32", "int64", "float", "double"}
+    if "format" in node and not (
+        raw_type in {"integer", "number"} and node["format"] in numeric_formats
+    ):
         result["format"] = node["format"]
     if "enum" in node:
         result["enum"] = sorted(map(str, node["enum"]))
@@ -224,6 +227,19 @@ def normalize_schema(spec: dict[str, Any], schema: Any, depth: int = 0) -> Any:
         }
         result["required"] = sorted(node.get("required", []))
     return result
+
+
+def _content_schema(content: Any) -> Any:
+    """取 JSON 请求/响应体 schema；兼容 springdoc 默认生成的 */* 媒体类型。"""
+    if not isinstance(content, dict) or not content:
+        return None
+    if "application/json" in content:
+        entry = content["application/json"]
+    elif "*/*" in content:
+        entry = content["*/*"]
+    else:
+        entry = next(iter(content.values()))
+    return entry.get("schema") if isinstance(entry, dict) else None
 
 
 def normalize_openapi(spec: dict[str, Any]) -> dict[str, Any]:
@@ -250,20 +266,18 @@ def normalize_openapi(spec: dict[str, Any]) -> dict[str, Any]:
             raw_body = op.get("requestBody")
             if raw_body is not None:
                 body = _resolve_ref(spec, raw_body)
-                content = body.get("content", {}).get("application/json", {})
+                schema = _content_schema(body.get("content", {}))
                 request_body = {
                     "required": bool(body.get("required", False)),
-                    "schema": normalize_schema(spec, content.get("schema", {})),
+                    "schema": normalize_schema(spec, schema if schema is not None else {}),
                 }
 
             responses: dict[str, Any] = {}
             for code, raw_resp in op.get("responses", {}).items():
                 resp = _resolve_ref(spec, raw_resp)
-                content = resp.get("content", {})
-                if "application/json" in content:
-                    schema = normalize_schema(spec, content["application/json"].get("schema", {}))
-                else:
-                    schema = None
+                schema = _content_schema(resp.get("content", {}))
+                if schema is not None:
+                    schema = normalize_schema(spec, schema)
                 responses[str(code)] = schema
 
             operations[method.lower()] = {

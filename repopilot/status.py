@@ -9,6 +9,7 @@ from typing import Any
 from repopilot.checkpoint import create_checkpointer
 from repopilot.config import Settings
 from repopilot.events.logger import EventLogger
+from repopilot.project_config import load_project_config
 from repopilot.runner import build_runtime, extract_interrupts, interrupt_payload
 
 
@@ -51,6 +52,8 @@ def collect_status(
         "status": gate.get("status", "unknown"),
         "failure_reason": gate.get("failure_reason"),
         "attempts": gate.get("attempts", 0),
+        "backend_stack": gate.get("backend_stack")
+        or load_project_config(workspace).backend.stack,
         "contract_version": gate.get("contract_version"),
         "contract_approved": gate.get("contract_approved"),
         "delivery_approved": gate.get("delivery_approved"),

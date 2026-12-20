@@ -63,6 +63,7 @@ def _record_from_summary(
         "delivered": delivered,
         "status": status,
         "failure_reason": summary.get("failure_reason"),
+        "backend_stack": summary.get("backend_stack"),
         "attempts": attempts,
         "repair_rounds": max(attempts - 1, 0),
         "frontend_attempts": summary.get("frontend_attempts", 0),
@@ -119,7 +120,7 @@ def _aggregate(results: list[dict[str, Any]]) -> dict[str, Any]:
 def render_markdown(payload: dict[str, Any]) -> str:
     """生成可直接粘贴进 README 的评测结果表。"""
     lines = [
-        "| 任务 | 是否交付 | 修复轮数 | 前端构建 | 接口覆盖 | 后端 pytest | 契约一致 | Token |",
+        "| 任务 | 是否交付 | 修复轮数 | 前端构建 | 接口覆盖 | 后端测试 | 契约一致 | Token |",
         "| --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for item in payload.get("tasks", []):
@@ -154,15 +155,21 @@ def run_eval(
     runner: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     model=None,
     results_dir: Path | None = None,
+    backend_stack: str | None = None,
 ) -> dict[str, Any]:
     selected = select_tasks(tasks, task_ids, limit)
+    resolved_stack = backend_stack or settings.backend_stack
     if runner is None:
         if model is None:
             model = build_chat_model(settings)
 
         def runner(task: dict[str, Any]) -> dict[str, Any]:
             return run_requirement(
-                settings, model, task["requirement"], auto_approve=True
+                settings,
+                model,
+                task["requirement"],
+                auto_approve=True,
+                backend_stack=task.get("backend_stack") or resolved_stack,
             )
 
     results: list[dict[str, Any]] = []
@@ -198,6 +205,8 @@ def run_eval(
     payload = {
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "model": settings.model_name,
+        "agent_models": settings.agent_model_summary(),
+        "backend_stack": resolved_stack,
         "sandbox_mode": settings.sandbox_mode,
         "tasks": results,
         "summary": _aggregate(results),

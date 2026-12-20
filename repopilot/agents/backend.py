@@ -1,9 +1,17 @@
-"""Backend Agent：通过 Skills 工具循环在 backend/ 下生成 FastAPI 代码与测试。"""
+"""Backend Agent：通过 Skills 工具循环在 backend/ 下生成后端代码与测试。
+
+按 ProjectConfig 的后端技术栈选择生成规范：fastapi（默认）或 springboot。
+"""
 
 from __future__ import annotations
 
+from repopilot.agents.springboot_prompt import (
+    SPRINGBOOT_TASK_INTRO,
+    build_springboot_system_prompt,
+)
 from repopilot.agents.tool_agent import ToolLoopAgent
 from repopilot.gates.backend import GateResult
+from repopilot.project_config import backend_stack_of
 from repopilot.schemas.architecture import ArchitectOutput
 from repopilot.schemas.protocol import GateFeedback
 from repopilot.schemas.revision import RevisionPlan
@@ -39,6 +47,12 @@ SYSTEM_PROMPT = """你是 RepoPilot 的 Backend Agent，负责根据 Architect �
 TASK_INTRO = "请根据下面的架构设计与 OpenAPI 契约，在 backend/ 目录下生成完整的 FastAPI 后端代码与 pytest 测试。"
 
 
+def _prompt_for(project_config) -> tuple[str, str]:
+    if backend_stack_of(project_config) == "springboot":
+        return build_springboot_system_prompt(project_config), SPRINGBOOT_TASK_INTRO
+    return SYSTEM_PROMPT, TASK_INTRO
+
+
 class BackendAgent(ToolLoopAgent):
     name = "backend"
 
@@ -57,16 +71,19 @@ class BackendAgent(ToolLoopAgent):
         architecture: ArchitectOutput,
         contract: dict,
         feedback: GateFeedback | GateResult | None = None,
+        project_config=None,
     ) -> str:
-        self._emit("generate_start", retry=feedback is not None)
+        stack = backend_stack_of(project_config)
+        self._emit("generate_start", retry=feedback is not None, backend_stack=stack)
         feedback_text = (
             self.context_builder.format_backend_feedback(feedback)
             if feedback is not None
             else None
         )
+        system_prompt, task_intro = _prompt_for(project_config)
         messages = self.context_builder.build_worker_messages(
-            SYSTEM_PROMPT,
-            TASK_INTRO,
+            system_prompt,
+            task_intro,
             architecture,
             contract,
             feedback_text=feedback_text,
@@ -81,21 +98,25 @@ class BackendAgent(ToolLoopAgent):
         contract: dict,
         revision_plan: RevisionPlan,
         feedback: GateFeedback | GateResult | None = None,
+        project_config=None,
     ) -> str:
+        stack = backend_stack_of(project_config)
         self._emit(
             "revision_start",
             retry=feedback is not None,
             scope=revision_plan.scope,
             user_request=revision_plan.user_request,
+            backend_stack=stack,
         )
         feedback_text = (
             self.context_builder.format_backend_feedback(feedback)
             if feedback is not None
             else None
         )
+        system_prompt, _task_intro = _prompt_for(project_config)
         intro = self.context_builder.format_revision_intro(revision_plan, "backend")
         messages = self.context_builder.build_worker_messages(
-            SYSTEM_PROMPT,
+            system_prompt,
             intro,
             architecture,
             contract,

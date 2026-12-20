@@ -19,6 +19,12 @@ from repopilot.events.logger import EventLogger
 from repopilot.gates.backend import BackendGate, GateResult
 from repopilot.gates.frontend import FrontendGate, FrontendGateResult
 from repopilot.graph.main import build_graph
+from repopilot.llm import resolve_agent_models
+from repopilot.project_config import (
+    build_project_config,
+    load_project_config,
+    write_project_config,
+)
 from repopilot.sandbox import build_executor
 from repopilot.schemas.architecture import ArchitectOutput
 from repopilot.schemas.plan import DevPlan
@@ -54,17 +60,21 @@ def build_runtime(
     )
     frontend_registry = build_default_registry(workspace, write_prefixes=("frontend",))
     backend_registry = build_default_registry(workspace, write_prefixes=("backend",))
-    manager = ManagerAgent(model, logger, tracker=tracker)
-    architect = ArchitectAgent(model, workspace, logger, tracker=tracker)
-    frontend = FrontendAgent(model, frontend_registry, logger, tracker=tracker)
-    backend = BackendAgent(model, backend_registry, logger, tracker=tracker)
+    models = resolve_agent_models(settings, model)
+    manager = ManagerAgent(models["manager"], logger, tracker=tracker)
+    architect = ArchitectAgent(models["architect"], workspace, logger, tracker=tracker)
+    frontend = FrontendAgent(models["frontend"], frontend_registry, logger, tracker=tracker)
+    backend = BackendAgent(models["backend"], backend_registry, logger, tracker=tracker)
+    project_config = load_project_config(workspace)
     frontend_gate = FrontendGate(
         workspace,
         logger=logger,
         executor=executor,
         npm_registry=settings.npm_registry,
     )
-    backend_gate = BackendGate(workspace, logger=logger, executor=executor)
+    backend_gate = BackendGate(
+        workspace, logger=logger, executor=executor, project_config=project_config
+    )
     graph = build_graph(
         manager,
         architect,
@@ -153,6 +163,7 @@ def summarize_run(
             "install_output": fg.install_output,
         }
     )
+    project_config = load_project_config(workspace)
     backend_summary = (
         None
         if bg is None
@@ -163,6 +174,7 @@ def summarize_run(
             "contract_problems": bg.contract_problems,
             "pytest_output": bg.pytest_output,
             "openapi_error": bg.openapi_error,
+            "stack": getattr(bg, "stack", project_config.backend.stack),
         }
     )
     token_usage = tracker.snapshot()
@@ -179,6 +191,8 @@ def summarize_run(
         "delivery_approval": result.get("delivery_approval"),
         "contract_version": result.get("contract_version"),
         "contract_hash": result.get("contract_hash"),
+        "backend_stack": project_config.backend.stack,
+        "project_config": project_config.model_dump(),
         "token_usage": token_usage,
         "estimated_cost": estimated_cost,
         "frontend": frontend_summary,
@@ -211,6 +225,8 @@ def summarize_run(
         "delivery_approval": result.get("delivery_approval"),
         "contract_version": result.get("contract_version"),
         "contract_hash": result.get("contract_hash"),
+        "backend_stack": project_config.backend.stack,
+        "project_config": project_config,
         "architect_error": result.get("architect_error"),
         "frontend_attempts": result.get("frontend_attempts", 0),
         "backend_attempts": result.get("backend_attempts", 0),
@@ -231,10 +247,13 @@ def run_requirement(
     auto_approve: bool = True,
     ask_approval=None,
     workspace_root: Path | None = None,
+    backend_stack: str | None = None,
 ) -> dict:
     """创建独立工作区并执行一次完整生成流程，返回结果摘要。"""
     root = Path(workspace_root) if workspace_root is not None else settings.workspace_root
+    project_config = build_project_config(backend_stack or settings.backend_stack)
     workspace = create_run_workspace(root, requirement)
+    write_project_config(workspace, project_config)
     logger = EventLogger(workspace / "events.jsonl", run_id=workspace.name)
     logger.emit(
         "cli",
@@ -242,6 +261,7 @@ def run_requirement(
         requirement=requirement,
         workspace=str(workspace),
         sandbox=settings.sandbox_mode,
+        backend_stack=project_config.backend.stack,
     )
     checkpointer = create_checkpointer(settings.db_url)
     graph, tracker = build_runtime(settings, model, workspace, logger, checkpointer)
@@ -250,6 +270,7 @@ def run_requirement(
     initial_state = {
         "requirement": requirement,
         "run_id": workspace.name,
+        "project_config": project_config.model_dump(),
         "frontend_attempts": 0,
         "backend_attempts": 0,
         "attempts": 0,

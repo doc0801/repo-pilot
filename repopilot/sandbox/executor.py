@@ -10,12 +10,86 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
+from repopilot.project_config import build_project_config
+
 PY_IMAGE = "repopilot-sandbox-py:latest"
 NODE_IMAGE = "node:20-alpine"
+JAVA_IMAGE = "repopilot-sandbox-java:latest"
+JAVA_BASE_IMAGE = "maven:3.9-eclipse-temurin-17"
 PY_DOCKERFILE_TEMPLATE = (
     "FROM {base}\n"
     "RUN pip install --no-cache-dir fastapi pydantic sqlalchemy pytest httpx uvicorn\n"
 )
+
+
+def _java_warmup_pom() -> str:
+    """与 ProjectConfig 固定的版本保持一致，预热 Maven 本地仓库。"""
+    spec = build_project_config("springboot").backend
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<project xmlns="http://maven.apache.org/POM/4.0.0" '
+        'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" '
+        'xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 '
+        'https://maven.apache.org/xsd/maven-4.0.0.xsd">'
+        "<modelVersion>4.0.0</modelVersion>"
+        "<parent>"
+        "<groupId>org.springframework.boot</groupId>"
+        "<artifactId>spring-boot-starter-parent</artifactId>"
+        f"<version>{spec.framework_version}</version>"
+        "<relativePath/>"
+        "</parent>"
+        "<groupId>com.example</groupId>"
+        "<artifactId>warmup</artifactId>"
+        "<version>1.0.0</version>"
+        f"<properties><java.version>{spec.java_version}</java.version></properties>"
+        "<dependencies>"
+        "<dependency><groupId>org.springframework.boot</groupId>"
+        "<artifactId>spring-boot-starter-web</artifactId></dependency>"
+        "<dependency><groupId>org.springframework.boot</groupId>"
+        "<artifactId>spring-boot-starter-validation</artifactId></dependency>"
+        "<dependency><groupId>org.springframework.boot</groupId>"
+        "<artifactId>spring-boot-starter-security</artifactId></dependency>"
+        "<dependency><groupId>com.baomidou</groupId>"
+        "<artifactId>mybatis-plus-spring-boot3-starter</artifactId>"
+        f"<version>{spec.orm_version}</version></dependency>"
+        "<dependency><groupId>com.mysql</groupId>"
+        "<artifactId>mysql-connector-j</artifactId><scope>runtime</scope></dependency>"
+        "<dependency><groupId>com.h2database</groupId>"
+        "<artifactId>h2</artifactId><scope>test</scope></dependency>"
+        "<dependency><groupId>org.springdoc</groupId>"
+        "<artifactId>springdoc-openapi-starter-webmvc-ui</artifactId>"
+        f"<version>{spec.springdoc_version}</version></dependency>"
+        "<dependency><groupId>org.springframework.boot</groupId>"
+        "<artifactId>spring-boot-starter-test</artifactId><scope>test</scope></dependency>"
+        "</dependencies>"
+        "<build><plugins><plugin><groupId>org.springframework.boot</groupId>"
+        "<artifactId>spring-boot-maven-plugin</artifactId></plugin></plugins></build>"
+        "</project>"
+    )
+
+
+def java_dockerfile() -> str:
+    """构建带 Maven 本地仓库缓存的 Java 沙箱镜像（构建阶段需要网络）。"""
+    pom = _java_warmup_pom()
+    app = (
+        "package com.example; "
+        "@org.springframework.boot.autoconfigure.SpringBootApplication "
+        "public class Application { public static void main(String[] args) {} }"
+    )
+    test = (
+        "package com.example; "
+        "import org.junit.jupiter.api.Test; "
+        "public class WarmupTest { @Test void ok() {} }"
+    )
+    return (
+        f"FROM {JAVA_BASE_IMAGE}\n"
+        "RUN mkdir -p /opt/warmup/src/main/java/com/example "
+        "/opt/warmup/src/test/java/com/example\n"
+        f"RUN printf '%s' '{pom}' > /opt/warmup/pom.xml\n"
+        f"RUN printf '%s' '{app}' > /opt/warmup/src/main/java/com/example/Application.java\n"
+        f"RUN printf '%s' '{test}' > /opt/warmup/src/test/java/com/example/WarmupTest.java\n"
+        "RUN cd /opt/warmup && mvn -B -q package\n"
+    )
 
 
 class SandboxError(RuntimeError):
@@ -78,6 +152,14 @@ class SubprocessExecutor(BaseExecutor):
             if npm is None:
                 return ExecResult(127, "未找到 npm，请先安装 Node.js")
             argv[0] = npm
+        elif argv and argv[0] == "mvn":
+            mvn = shutil.which("mvn")
+            if mvn is None:
+                return ExecResult(
+                    127,
+                    "未找到 mvn，请安装 Maven 或使用 REPOPILOT_SANDBOX_MODE=docker",
+                )
+            argv[0] = mvn
 
         env = self._build_env(cwd)
         try:
@@ -126,7 +208,20 @@ class DockerExecutor(BaseExecutor):
     def _node_image(self) -> str:
         return self._base_image(NODE_IMAGE)
 
-    def _dockerfile(self) -> str:
+    def _image_for(self, kind: str) -> str:
+        if kind == "python":
+            return PY_IMAGE
+        if kind == "java":
+            return JAVA_IMAGE
+        return self._node_image()
+
+    def _dockerfile(self, kind: str = "python") -> str:
+        if kind == "java":
+            return java_dockerfile().replace(
+                f"FROM {JAVA_BASE_IMAGE}",
+                f"FROM {self._base_image(JAVA_BASE_IMAGE)}",
+                1,
+            )
         return PY_DOCKERFILE_TEMPLATE.format(base=self._base_image("python:3.12-slim"))
 
     def _docker(
@@ -162,14 +257,16 @@ class DockerExecutor(BaseExecutor):
     def _ensure_image(self, kind: str) -> str:
         if kind in self._errors:
             raise SandboxError(self._errors[kind])
-        image = PY_IMAGE if kind == "python" else self._node_image()
+        image = self._image_for(kind)
         if kind in self._ready:
             return image
         inspect = self._docker(["image", "inspect", image], timeout=30)
         if inspect.returncode != 0:
-            if kind == "python":
+            if kind in {"python", "java"}:
                 build = self._docker(
-                    ["build", "-t", PY_IMAGE, "-"], timeout=600, input_text=self._dockerfile()
+                    ["build", "-t", image, "-"],
+                    timeout=1200 if kind == "java" else 600,
+                    input_text=self._dockerfile(kind),
                 )
                 if build.returncode != 0:
                     error = f"构建沙箱镜像失败: {build.output[-1000:]}"
@@ -187,7 +284,7 @@ class DockerExecutor(BaseExecutor):
     def _build_command(
         self, cmd: list[str], cwd: Path, *, network: bool, kind: str
     ) -> list[str]:
-        image = PY_IMAGE if kind == "python" else self._node_image()
+        image = self._image_for(kind)
         cwd = Path(cwd).resolve()
         try:
             rel = cwd.relative_to(self.workspace).as_posix()
@@ -220,6 +317,13 @@ class DockerExecutor(BaseExecutor):
                 "repopilot_npm_cache:/root/.npm",
                 "-e",
                 "CI=true",
+            ]
+        elif kind == "java":
+            args += [
+                "-e",
+                "MAVEN_OPTS=-Dmaven.repo.local=/root/.m2/repository",
+                "-e",
+                "HOME=/root",
             ]
         else:
             args += ["-e", "PYTHONDONTWRITEBYTECODE=1", "-e", f"PYTHONPATH={workdir}"]

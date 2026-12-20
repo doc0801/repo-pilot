@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from repopilot.project_config import load_project_config
 from repopilot.revision.workspace import read_json, read_revisions
 from repopilot.schemas.revision import RevisionPlan
 from repopilot.workspace.manager import read_run_meta
@@ -14,6 +15,7 @@ IGNORED_DIRS = {
     ".git",
     "node_modules",
     "dist",
+    "target",
     "__pycache__",
     ".pytest_cache",
     ".venv",
@@ -56,10 +58,12 @@ def load_project_context(workspace: Path) -> dict:
     revisions = read_revisions(workspace)
     contract_path = workspace / "contract" / "openapi.json"
     contract_hash = sha256_file(contract_path) if contract_path.is_file() else ""
+    project_config = load_project_config(workspace)
     return {
         "run_id": workspace.name,
         "requirement": meta.get("requirement", ""),
         "workspace": str(workspace),
+        "project_config": project_config.model_dump(),
         "plan": plan,
         "architecture": architecture,
         "contract": contract,

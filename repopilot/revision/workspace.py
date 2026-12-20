@@ -18,11 +18,12 @@ from repopilot.workspace.manifest import build_manifest
 
 AUTHOR = Actor("RepoPilot", "repopilot@local")
 COPY_DIRS = ("contract", "manifests", "frontend", "backend")
-COPY_FILES = ("run_meta.json", "plan.json")
+COPY_FILES = ("run_meta.json", "plan.json", "project_config.json")
 IGNORE_NAMES = {
     ".git",
     "node_modules",
     "dist",
+    "target",
     "__pycache__",
     ".pytest_cache",
     ".venv",
@@ -241,7 +242,7 @@ def accept_revision(
     _sync_dir(
         revision_workspace / "backend",
         canonical_workspace / "backend",
-        preserve={"__pycache__"},
+        preserve={"__pycache__", "target"},
     )
 
     revisions_dir = canonical_workspace / "revisions" / revision_id

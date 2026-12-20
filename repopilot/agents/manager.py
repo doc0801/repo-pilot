@@ -7,6 +7,7 @@ import time
 from langchain_core.messages import HumanMessage
 
 from repopilot.agents.base import BaseAgent
+from repopilot.project_config import backend_stack_of
 from repopilot.revision.context import normalize_revision_plan
 from repopilot.schemas.plan import DevPlan
 from repopilot.schemas.revision import RevisionPlan
@@ -14,7 +15,7 @@ from repopilot.schemas.revision import RevisionPlan
 SYSTEM_PROMPT = """你是 RepoPilot 的 Manager Agent，负责把用户的自然语言需求转成结构化开发计划。
 
 约束：
-- 目标软件固定为 Vue3 + Element Plus 前端、FastAPI + SQLAlchemy + MySQL 后端的 CRUD Web 应用。
+- 目标软件是前后端分离的 CRUD Web 应用，具体技术栈以下方提供的 Project Config 为准（未提供时默认为 Vue3 + Element Plus 前端、FastAPI + SQLAlchemy + MySQL 后端）。
 - 只规划中小型 CRUD 应用：登录鉴权、基础业务模块、数据库 CRUD、表格/表单页面、基础测试。
 - 超出范围的诉求（复杂工作流、报表、大数据、多语言多框架、生产部署）写入 non_goals。
 - 每个模块拆到可独立开发的数据实体与操作。
@@ -33,6 +34,7 @@ scope 判断规则（必须结合项目事实，不能只看用户文本里的�
 - affected_files 只能从提供的项目文件清单中选择真实存在的相对路径；不确定时留空并说明。
 - risk_level=high 或 confidence<0.6 时应升级为 architect。
 - 验收条件必须可验证；required_agents 按 scope 填写。
+- 当前项目技术栈固定，修订中不能更换后端技术栈；如果用户需求是迁移技术栈，将 stack_change_required 设为 true 并在 reason 中说明。
 """
 
 
@@ -113,10 +115,16 @@ class ManagerAgent(BaseAgent):
         )
         return plan
 
-    def plan(self, requirement: str) -> DevPlan:
-        self._emit("plan_start", requirement=requirement)
+    def plan(self, requirement: str, project_config=None) -> DevPlan:
+        self._emit(
+            "plan_start",
+            requirement=requirement,
+            backend_stack=backend_stack_of(project_config),
+        )
         structured = self.model.with_structured_output(DevPlan, include_raw=True)
-        messages = self.context_builder.build_manager_messages(SYSTEM_PROMPT, requirement)
+        messages = self.context_builder.build_manager_messages(
+            SYSTEM_PROMPT, requirement, project_config=project_config
+        )
 
         plan: DevPlan | None = None
         last_error: Exception | None = None

@@ -23,6 +23,7 @@ from repopilot.agents.manager import ManagerAgent
 from repopilot.gates.backend import BackendGate
 from repopilot.gates.frontend import FrontendGate
 from repopilot.graph.state import RepoPilotState
+from repopilot.project_config import backend_stack_of, load_project_config
 from repopilot.schemas.architecture import ArchitectOutput
 from repopilot.schemas.plan import DevPlan
 from repopilot.schemas.protocol import AgentPayload, ApprovalDecision, ArtifactRef, GateFeedback
@@ -111,6 +112,12 @@ def build_revision_graph(
         if contract_hash and envelope.artifact_refs[0].sha256 != contract_hash:
             raise ValueError("AgentPayload 契约引用与 payload 哈希不一致")
 
+    def _project_config(state: RepoPilotState) -> dict:
+        config = state.get("project_config")
+        if config:
+            return config
+        return load_project_config(workspace).model_dump()
+
     def _contract_ref(state: RepoPilotState) -> ArtifactRef:
         contract_path = workspace / "contract" / "openapi.json"
         size = contract_path.stat().st_size if contract_path.is_file() else 0
@@ -132,6 +139,7 @@ def build_revision_graph(
             "contract": state["contract"],
             "architecture": state["architecture"],
             "plan": state["plan"],
+            "project_config": _project_config(state),
             "contract_version": state.get("contract_version"),
             "contract_hash": state.get("contract_hash"),
             "revision_plan": state.get("revision_plan"),
@@ -153,6 +161,7 @@ def build_revision_graph(
         return envelope.model_dump()
 
     def revision_manager_node(state: RepoPilotState) -> dict:
+        config = _project_config(state)
         try:
             plan = manager.plan_revision(
                 project_context,
@@ -161,13 +170,32 @@ def build_revision_graph(
             )
         except ValueError as exc:
             _emit("revision_manager", "revision_plan_failed", error=str(exc))
-            return {"status": "failed", "failure_reason": "revision_plan_failed"}
+            return {
+                "status": "failed",
+                "failure_reason": "revision_plan_failed",
+                "project_config": config,
+            }
+        if plan.stack_change_required:
+            _emit(
+                "revision_manager",
+                "revision_plan_failed",
+                error="stack_change_unsupported",
+                reason=plan.reason,
+            )
+            return {
+                "status": "failed",
+                "failure_reason": "stack_change_unsupported",
+                "revision_plan": plan.model_dump(),
+                "revision_scope": plan.scope,
+                "project_config": config,
+            }
         active_frontend, active_backend = SCOPE_FLAGS[plan.scope]
         return {
             "revision_plan": plan.model_dump(),
             "revision_scope": plan.scope,
             "active_frontend": active_frontend,
             "active_backend": active_backend,
+            "project_config": config,
         }
 
     def after_revision_manager(state: RepoPilotState):
@@ -193,6 +221,7 @@ def build_revision_graph(
                 state["contract"] or {},
                 revision_plan,
                 feedback=state.get("architect_error"),
+                project_config=_project_config(state),
             )
         except ValueError as exc:
             _emit("architect", "revision_design_failed", attempt=attempts, error=str(exc))
@@ -357,6 +386,7 @@ def build_revision_graph(
             data["contract"],
             RevisionPlan.model_validate(data["revision_plan"]),
             feedback=_feedback_from_payload(data),
+            project_config=data.get("project_config"),
         )
         manifest = build_manifest(
             workspace,
@@ -500,6 +530,7 @@ def build_revision_graph(
             "revision_id": state.get("revision_id"),
             "base_revision": state.get("base_revision"),
             "scope": state.get("revision_scope"),
+            "backend_stack": backend_stack_of(state.get("project_config")),
             "workspace": str(workspace),
             "contract_version": state.get("contract_version"),
             "frontend": {
