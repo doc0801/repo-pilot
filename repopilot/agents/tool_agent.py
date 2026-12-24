@@ -38,6 +38,23 @@ class ToolLoopAgent(BaseAgent):
             for spec in self.registry.spec()
         ]
 
+    @staticmethod
+    def _contract_read_guard(name: str, args: dict) -> str | None:
+        if name != "read_file":
+            return None
+        raw = str(args.get("path") or "").replace("\\", "/")
+        while raw.startswith("./"):
+            raw = raw[2:]
+        if raw not in {"contract/openapi.json", "contract/architecture.json"}:
+            return None
+        if args.get("start_line") is not None or args.get("end_line") is not None:
+            return None
+        return (
+            "提示：当前上下文已提供完整契约摘要与架构摘要（全部字段、约束、接口、状态码与鉴权），"
+            "请直接基于摘要开发，不要整文件读取。若确需核对细节，请用 read_file 指定 "
+            "start_line/end_line 分段读取。"
+        )
+
     def _run_tool_loop(self, messages: list) -> str:
         bound = self.model.bind_tools(self._tool_schemas())
         levels = {spec["name"]: spec["level"] for spec in self.registry.spec()}
@@ -96,15 +113,22 @@ class ToolLoopAgent(BaseAgent):
                     continue
                 started = time.perf_counter()
                 ok = True
-                try:
-                    result = self.registry.invoke(name, **args)
-                    content = (
-                        result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
-                    )
-                    content = self.context_builder.truncate_tool_output(content)
-                except SkillError as exc:
+                contract_read_guard = self._contract_read_guard(name, args)
+                if contract_read_guard is not None:
+                    content = contract_read_guard
                     ok = False
-                    content = f"错误: {exc}"
+                else:
+                    try:
+                        result = self.registry.invoke(name, **args)
+                        content = (
+                            result
+                            if isinstance(result, str)
+                            else json.dumps(result, ensure_ascii=False)
+                        )
+                        content = self.context_builder.truncate_tool_output(content)
+                    except SkillError as exc:
+                        ok = False
+                        content = f"错误: {exc}"
                 duration_ms = (time.perf_counter() - started) * 1000
                 self._emit(
                     "tool_result",

@@ -59,6 +59,63 @@ def test_write_file_rejects_oversized_content(tmp_path):
         registry.invoke("write_file", path="huge.txt", content="x" * 200001)
 
 
+def test_write_files_batch_writes_and_summarizes(tmp_path):
+    registry = build_default_registry(tmp_path)
+
+    result = registry.invoke(
+        "write_files",
+        files=[
+            {"path": "backend/app/__init__.py", "content": ""},
+            {"path": "backend/app/main.py", "content": "print('ok')\n"},
+        ],
+    )
+
+    assert "已批量写入 2 个文件" in result
+    assert "backend/app/main.py" in result
+    assert (tmp_path / "backend" / "app" / "main.py").read_text(encoding="utf-8") == "print('ok')\n"
+
+
+def test_write_files_rejects_invalid_batch_without_partial_writes(tmp_path):
+    registry = build_default_registry(tmp_path, write_prefixes=("frontend",))
+
+    with pytest.raises(SkillError, match="允许目录"):
+        registry.invoke(
+            "write_files",
+            files=[
+                {"path": "frontend/ok.js", "content": "ok"},
+                {"path": "backend/bad.py", "content": "bad"},
+            ],
+        )
+    assert not (tmp_path / "frontend" / "ok.js").exists()
+    assert not (tmp_path / "backend" / "bad.py").exists()
+
+    with pytest.raises(SkillError, match="重复路径"):
+        registry.invoke(
+            "write_files",
+            files=[
+                {"path": "frontend/a.js", "content": "1"},
+                {"path": "frontend/./a.js", "content": "2"},
+            ],
+        )
+    assert not (tmp_path / "frontend" / "a.js").exists()
+
+    with pytest.raises(SkillError, match="超过上限"):
+        registry.invoke(
+            "write_files",
+            files=[
+                {"path": f"frontend/f{i}.js", "content": "x" * 20000}
+                for i in range(7)
+            ],
+        )
+    assert not (tmp_path / "frontend").exists()
+
+    with pytest.raises(SkillError, match="参数校验失败"):
+        registry.invoke(
+            "write_files",
+            files=[{"path": f"frontend/f{i}.js", "content": "x"} for i in range(9)],
+        )
+
+
 def test_write_prefixes_restrict_writes_but_allow_reads(tmp_path):
     registry = build_default_registry(tmp_path, write_prefixes=("frontend",))
     (tmp_path / "contract").mkdir()

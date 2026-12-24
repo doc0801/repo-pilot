@@ -19,7 +19,7 @@ from repopilot.skills.registry import SkillRegistry
 
 SYSTEM_PROMPT = """你是 RepoPilot 的 Backend Agent，负责根据 Architect 的架构设计与 OpenAPI 契约，在工作区的 backend/ 目录下生成可运行的 FastAPI 后端代码与 pytest 测试。
 
-可用工具：read_file / list_dir / search_code / write_file。必须通过工具创建和修改文件，最终回复只做简短总结，不要输出大段代码。
+可用工具：read_file / list_dir / search_code / write_file / write_files。必须通过工具创建和修改文件，最终回复只做简短总结，不要输出大段代码。创建多个新文件时优先使用 write_files 批量写入（每批 1-8 个文件），单个文件修改用 write_file。
 
 必须交付的文件：
 - backend/app/__init__.py
@@ -42,6 +42,7 @@ SYSTEM_PROMPT = """你是 RepoPilot 的 Backend Agent，负责根据 Architect �
 7. 登录成功返回 access_token 与 token_type。
 8. 测试使用 TestClient 与临时 SQLite 文件（在导入 app 之前设置环境变量 DATABASE_URL 指向临时文件），覆盖契约中每个接口的成功路径和至少一个鉴权失败或校验失败路径；测试不得依赖 MySQL 或网络。
 9. 完成后用简短文字总结写入了哪些文件。
+10. 按依赖分批写入：先写公共配置、数据库、模型与 Schema，再按模块写路由/服务，最后写测试；同层或同模块的多个新文件优先用一次 write_files 写入（每批 1-8 个文件），不要逐个小文件反复调用，也不要把大量无关代码塞进一次输出。
 """
 
 TASK_INTRO = "请根据下面的架构设计与 OpenAPI 契约，在 backend/ 目录下生成完整的 FastAPI 后端代码与 pytest 测试。"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fnmatch
+import os
 import re
 from pathlib import Path
 
@@ -13,6 +14,8 @@ from repopilot.skills.registry import Skill, SkillError, SkillLevel, SkillRegist
 IGNORED_DIRS = {".git", "node_modules", "__pycache__", ".venv", "dist", "target", ".pytest_cache"}
 MAX_READ_CHARS = 12000
 MAX_WRITE_CHARS = 200000
+MAX_WRITE_BATCH_FILES = 8
+MAX_WRITE_BATCH_CHARS = 120000
 
 
 class ReadFileArgs(BaseModel):
@@ -34,6 +37,19 @@ class SearchCodeArgs(BaseModel):
 class WriteFileArgs(BaseModel):
     path: str = Field(description="相对工作区根目录的文件路径")
     content: str = Field(description="完整文件内容")
+
+
+class WriteFileItem(BaseModel):
+    path: str = Field(description="相对工作区根目录的文件路径")
+    content: str = Field(description="完整文件内容")
+
+
+class WriteFilesArgs(BaseModel):
+    files: list[WriteFileItem] = Field(
+        description=f"要批量写入的文件列表（1-{MAX_WRITE_BATCH_FILES} 个，单批总字符不超过 {MAX_WRITE_BATCH_CHARS}）",
+        min_length=1,
+        max_length=MAX_WRITE_BATCH_FILES,
+    )
 
 
 def _resolve(workspace: Path, raw: str) -> Path:
@@ -129,6 +145,52 @@ def _write_file(workspace: Path, registry: SkillRegistry):
     return handler
 
 
+def _write_files(workspace: Path, registry: SkillRegistry):
+    def handler(args: WriteFilesArgs) -> str:
+        if not args.files:
+            raise SkillError("批量写入至少需要 1 个文件")
+        if len(args.files) > MAX_WRITE_BATCH_FILES:
+            raise SkillError(f"单批最多写入 {MAX_WRITE_BATCH_FILES} 个文件")
+        total_chars = sum(len(item.content) for item in args.files)
+        if total_chars > MAX_WRITE_BATCH_CHARS:
+            raise SkillError(
+                f"单批写入总字符超过上限 {MAX_WRITE_BATCH_CHARS}（实际 {total_chars} 字符）"
+            )
+
+        # 先完成全部校验，任一文件非法则整批不写入
+        prepared: list[tuple[WriteFileItem, Path]] = []
+        seen: set[str] = set()
+        for item in args.files:
+            if len(item.content) > MAX_WRITE_CHARS:
+                raise SkillError(
+                    f"写入内容超过上限 {MAX_WRITE_CHARS} 字符（{item.path} 实际 {len(item.content)} 字符）"
+                )
+            target = _resolve(workspace, item.path)
+            if target.is_dir():
+                raise SkillError(f"目标是目录，无法写入: {item.path}")
+            registry.ensure_write_allowed(target)
+            key = os.path.normcase(str(target))
+            if key in seen:
+                raise SkillError(f"同一批次中存在重复路径: {item.path}")
+            seen.add(key)
+            prepared.append((item, target))
+
+        written: list[str] = []
+        for item, target in prepared:
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(item.content, encoding="utf-8")
+            except OSError as exc:
+                done = "、".join(written) if written else "无"
+                raise SkillError(
+                    f"批量写入中断：已写入 {done}；失败 {item.path}: {exc}"
+                ) from exc
+            written.append(f"{item.path}（{len(item.content)} 字符）")
+        return f"已批量写入 {len(written)} 个文件：" + "、".join(written)
+
+    return handler
+
+
 def build_default_registry(
     workspace: Path,
     *,
@@ -173,10 +235,19 @@ def build_default_registry(
     registry.register(
         Skill(
             name="write_file",
-            description="向工作区内写入文本文件（自动创建父目录）",
+            description="向工作区内写入单个文本文件（自动创建父目录）",
             args_schema=WriteFileArgs,
             level=SkillLevel.WRITE,
             handler=_write_file(workspace, registry),
+        )
+    )
+    registry.register(
+        Skill(
+            name="write_files",
+            description="批量向工作区写入多个文本文件（先校验全部路径与权限，适合成组创建新文件）",
+            args_schema=WriteFilesArgs,
+            level=SkillLevel.WRITE,
+            handler=_write_files(workspace, registry),
         )
     )
     return registry

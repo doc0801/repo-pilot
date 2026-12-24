@@ -1,8 +1,14 @@
 import pytest
 from langchain_core.messages import AIMessage
 
+from repopilot.agents.base import BaseAgent
 from repopilot.agents.manager import ManagerAgent
-from repopilot.budget import BudgetExceededError, TokenTracker, extract_usage
+from repopilot.budget import (
+    BudgetExceededError,
+    TokenTracker,
+    extract_usage,
+    extract_usage_details,
+)
 from repopilot.schemas.plan import DevPlan, ModuleSpec, RequirementSpec
 
 
@@ -21,6 +27,119 @@ def test_extract_usage_fallback_to_response_metadata():
     )
     assert extract_usage(message) == (7, 3)
     assert extract_usage(None) == (0, 0)
+
+
+def test_extract_usage_details_deepseek_cache_fields():
+    message = AIMessage(
+        content="ok",
+        response_metadata={
+            "token_usage": {
+                "prompt_tokens": 100,
+                "completion_tokens": 20,
+                "prompt_cache_hit_tokens": 70,
+                "prompt_cache_miss_tokens": 30,
+            }
+        },
+    )
+    details = extract_usage_details(message)
+    assert details.input_tokens == 100
+    assert details.output_tokens == 20
+    assert details.cache_read_tokens == 70
+    assert details.cache_write_tokens == 0
+    assert details.cache_miss_tokens == 30
+    assert details.cache_reported is True
+    assert extract_usage(message) == (100, 20)
+
+
+def test_extract_usage_details_openai_and_langchain_cache_fields():
+    openai_message = AIMessage(
+        content="ok",
+        usage_metadata={"input_tokens": 120, "output_tokens": 10, "total_tokens": 130},
+        response_metadata={
+            "token_usage": {
+                "prompt_tokens": 120,
+                "completion_tokens": 10,
+                "prompt_tokens_details": {"cached_tokens": 64},
+            }
+        },
+    )
+    details = extract_usage_details(openai_message)
+    assert details.cache_read_tokens == 64
+    assert details.cache_miss_tokens == 56
+    assert details.cache_reported is True
+
+    langchain_message = AIMessage(
+        content="ok",
+        usage_metadata={
+            "input_tokens": 200,
+            "output_tokens": 30,
+            "total_tokens": 230,
+            "input_token_details": {"cache_read": 150, "cache_creation": 5},
+        },
+    )
+    details2 = extract_usage_details(langchain_message)
+    assert details2.cache_read_tokens == 150
+    assert details2.cache_write_tokens == 5
+    assert details2.cache_miss_tokens == 50
+    assert details2.cache_reported is True
+
+
+def test_extract_usage_details_without_cache_fields():
+    details = extract_usage_details(
+        AIMessage(
+            content="ok",
+            usage_metadata={"input_tokens": 10, "output_tokens": 2, "total_tokens": 12},
+        )
+    )
+    assert details.cache_reported is False
+    assert details.cache_read_tokens == 0
+    assert details.cache_miss_tokens == 0
+
+
+def test_tracker_records_cache_stats_and_persists(tmp_path):
+    usage_path = tmp_path / "token_usage.json"
+    tracker = TokenTracker(budget=10_000, usage_path=usage_path)
+    tracker.record(
+        "backend",
+        100,
+        10,
+        cache_read_tokens=70,
+        cache_miss_tokens=30,
+        cache_reported=True,
+    )
+    tracker.record("frontend", 50, 5)
+
+    snapshot = tracker.snapshot()
+    assert snapshot["cache_read_tokens"] == 70
+    assert snapshot["cache_miss_tokens"] == 30
+    assert snapshot["cache_reported_calls"] == 1
+    assert snapshot["by_agent"]["backend"]["cache_read_tokens"] == 70
+    assert snapshot["by_agent"]["frontend"]["cache_read_tokens"] == 0
+
+    reloaded = TokenTracker(budget=10_000, usage_path=usage_path)
+    assert reloaded.cache_read_tokens == 70
+    assert reloaded.cache_reported_calls == 1
+
+
+def test_base_agent_record_usage_passes_cache_fields():
+    tracker = TokenTracker(budget=10_000)
+    agent = BaseAgent(model=None, tracker=tracker)
+    message = AIMessage(
+        content="ok",
+        response_metadata={
+            "token_usage": {
+                "prompt_tokens": 100,
+                "completion_tokens": 10,
+                "prompt_cache_hit_tokens": 80,
+                "prompt_cache_miss_tokens": 20,
+            }
+        },
+    )
+    agent._record_usage(message)
+    snapshot = tracker.snapshot()
+    assert snapshot["input_tokens"] == 100
+    assert snapshot["cache_read_tokens"] == 80
+    assert snapshot["cache_reported_calls"] == 1
 
 
 def test_tracker_logs_usage_without_keyword_conflict(tmp_path):

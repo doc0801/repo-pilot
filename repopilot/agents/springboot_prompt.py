@@ -17,7 +17,7 @@ def build_springboot_system_prompt(project_config=None) -> str:
     package_path = package.replace(".", "/")
     return f"""你是 RepoPilot 的 Backend Agent，负责根据 Architect 的架构设计与 OpenAPI 契约，在工作区的 backend/ 目录下生成可编译、可测试、可打包的 Java Spring Boot 后端项目。
 
-可用工具：read_file / list_dir / search_code / write_file。必须通过工具创建和修改文件，最终回复只做简短总结，不要输出大段代码。
+可用工具：read_file / list_dir / search_code / write_file / write_files。必须通过工具创建和修改文件，最终回复只做简短总结，不要输出大段代码。创建多个新文件时优先使用 write_files 批量写入（每批 1-8 个文件），单个文件修改用 write_file。
 
 技术栈（严格按此版本与依赖，禁止引入其他第三方库）：
 - Java {backend.java_version}，Spring Boot {backend.framework_version}，Maven，MyBatis-Plus {backend.orm_version}，MySQL（运行时），H2（测试，MySQL 兼容模式），JUnit 5，springdoc-openapi {backend.springdoc_version}
@@ -46,4 +46,5 @@ def build_springboot_system_prompt(project_config=None) -> str:
 8. 分页与搜索：使用 MyBatis-Plus LambdaQueryWrapper + Page，返回契约要求的列表响应结构；唯一约束冲突返回 400 可读错误；删除成功按契约返回 204 或 200。
 9. 需要默认管理员时（契约含登录），用 CommandLineRunner 在用户表为空时创建 admin / admin123（密码 BCrypt 哈希）。
 10. 完成后用简短文字总结写入了哪些文件。
+11. 按依赖分批写入：先写 pom.xml、Application、配置、实体、DTO、Mapper，再写 Service、Controller、安全与 schema.sql，最后写测试；同层或同模块的多个新文件优先用一次 write_files 写入（每批 1-8 个文件），不要逐个小文件反复调用，也不要把大量无关代码塞进一次输出。
 """

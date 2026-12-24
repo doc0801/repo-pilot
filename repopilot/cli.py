@@ -279,6 +279,7 @@ def status(run_id: str = typer.Argument(..., help="要查看的 run_id（workspa
                 f"total={usage.get('total_tokens', 0)} "
                 f"(input={usage.get('input_tokens', 0)}, output={usage.get('output_tokens', 0)}, "
                 f"calls={usage.get('calls', 0)})"
+                + _cache_usage_suffix(usage)
             ),
         ),
         (
@@ -489,6 +490,17 @@ def _abort_on_prompt(workspace: Path, logger: EventLogger) -> None:
     raise typer.Exit(code=1) from None
 
 
+def _cache_usage_suffix(usage: dict) -> str:
+    if not usage.get("cache_reported_calls"):
+        return ""
+    return (
+        f" | cache_read={usage.get('cache_read_tokens', 0)}"
+        f" cache_write={usage.get('cache_write_tokens', 0)}"
+        f" cache_miss={usage.get('cache_miss_tokens', 0)}"
+        f"（{usage.get('cache_reported_calls', 0)} 次调用返回缓存统计）"
+    )
+
+
 def _print_summary(summary: dict, settings: Settings) -> None:
     plan: DevPlan | None = summary.get("plan")
     architecture: ArchitectOutput | None = summary.get("architecture")
@@ -514,6 +526,7 @@ def _print_summary(summary: dict, settings: Settings) -> None:
         f"output={token_usage.get('output_tokens', 0)} "
         f"total={token_usage.get('total_tokens', 0)} / 预算={token_usage.get('budget', 0)}"
         f"（{token_usage.get('calls', 0)} 次调用）"
+        + _cache_usage_suffix(token_usage)
     )
     if estimated_cost is not None:
         token_line += f" 估算成本={estimated_cost} {settings.price_currency}"
@@ -560,6 +573,7 @@ def _print_revision_summary(summary: dict, settings: Settings) -> None:
         f"output={token_usage.get('output_tokens', 0)} "
         f"total={token_usage.get('total_tokens', 0)} / 预算={token_usage.get('budget', 0)}"
         f"（{token_usage.get('calls', 0)} 次调用）"
+        + _cache_usage_suffix(token_usage)
     )
     console.print(f"修订工作区: [bold]{summary.get('revision_workspace')}[/]")
     if summary.get("accepted"):

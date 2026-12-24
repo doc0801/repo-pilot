@@ -172,8 +172,10 @@ repo-pilot/
 
 ### 14.2 上下文管理
 
-- `agents/context_builder.py` 统一构建 Manager/Architect/Worker messages，负责契约 JSON 大小控制与重试反馈格式化
-- 工具输出截断到 8000 字符；`read_file` 支持 `start_line/end_line` 与 20000 字符上限；`write_file` 上限 200000 字符
+- `agents/context_builder.py` 统一构建 Manager/Architect/Worker messages，负责契约/架构摘要、历史工具调用压缩与重试反馈格式化
+- Worker 使用完整契约摘要（Schema 字段、必填、约束、状态码、鉴权）与架构摘要；仅在门禁明确指出信息缺失时才分段读取完整契约
+- `trim_tool_history` 保留最近 3 个 Assistant 工具轮次，压缩更早的 ToolMessage 输出与 `AIMessage.tool_calls` 中的 `write_file`/`write_files` 全文为路径、长度与 SHA-256 元数据
+- `write_file` 上限 200000 字符；新增 `write_files` 批量写入（单批 1–8 个文件、总字符 120000，写入前完成全部路径与权限校验，失败不产生部分写入）
 - Frontend / Backend 各自使用带 `write_prefixes` 的 Skills Registry：只能写 `frontend/` 或 `backend/`，读取仍可访问整个工作区
 
 ### 14.3 产物一致性与结构化门禁
@@ -266,3 +268,44 @@ repo-pilot/
 
 - 单元测试覆盖 ProjectConfig 读写/回退/Revision 复制、Prompt 按技术栈选择、主图配置透传、Spring Boot 门禁用假执行器覆盖通过/缺文件/缺安全依赖/数据库配置错误/编译失败/测试失败/契约差异/OpenAPI 导出失败/打包失败/manifest 篡改、Docker Java 命令与镜像、契约格式归一化。
 - 真实端到端验证：构建 Java 沙箱镜像后执行 `repopilot run ... --backend-stack springboot --auto-approve`，要求 Maven 测试/打包通过且契约一致；真实结果再写入 README。
+
+## 17. 上下文与 Token 优化（工程化迭代）
+
+在保留 LangGraph 主流程与技术栈能力的前提下，针对真实运行中 93.4% 输入 Token 占比与历史源码重复进入上下文的问题做优化。
+
+### 17.1 实现内容
+
+- 历史工具调用压缩：`ContextBuilder.trim_tool_history` 同时压缩较早 `ToolMessage` 与 `AIMessage.tool_calls.arguments`；`write_file`/`write_files` 保留 path、content_length、content_sha256 与占位说明，保留最近 3 个工具调用轮次完整交互，保持 `tool_call_id` 配对与幂等。
+- 预算估算：`BaseAgent._estimate_messages_tokens` 纳入 `tool_calls` 参数，预算预留反映压缩后的真实上下文。
+- 批量写入：`write_files` 技能支持单批 1–8 个文件、单批总字符上限 120000；写入前统一校验路径越界、写入前缀权限、重复路径与大小限制，任一失败整批不写入；FastAPI / Spring Boot / Frontend Prompt 引导按依赖分批批量写入。
+- Worker 分层上下文：`contract_digest` 完整保留全部 Schema 字段、约束、状态码、鉴权与接口；Worker 默认注入契约摘要 + 架构摘要；`ToolLoopAgent` 阻止对 `contract/openapi.json`、`contract/architecture.json` 的无行段整文件读取，引导仅在门禁明确指出缺失时分段读取。
+- 缓存统计：`extract_usage_details` 兼容 DeepSeek `prompt_cache_hit_tokens`/`prompt_cache_miss_tokens`、OpenAI `prompt_tokens_details.cached_tokens` 与 LangChain `input_token_details`；`TokenTracker` 持久化 `cache_read_tokens`、`cache_write_tokens`、`cache_miss_tokens`、`cache_reported_calls` 与 by_agent 缓存拆分，CLI 输出缓存统计。
+- 测试：新增历史压缩（write_file/write_files、配对/幂等/工具循环）、预算估算、`write_files` 权限/重复/限额、契约摘要完整性/大契约不截断、整文件读取守卫与缓存字段提取/持久化测试。
+
+### 17.2 真实端到端对照结果（Spring Boot 实验室管理系统）
+
+| 运行 | 范围 | 结果 | Token / 调用 | 说明 |
+| --- | --- | --- | --- | --- |
+| 基线 | 25 接口 / 5 实体 / 6 页面 | done | 1,695,185 / 38 次 | 输入 1,583,962（93.4%）；无缓存统计 |
+| 测试1（P0） | 36 接口 / 5 实体 / 10 页面 | 失败（预算熔断） | 记录 1,976,419 / 74 次 | Backend 平均输入 51,275 → 29,951（-41.6%）；77KB 契约被截断导致 59 次整文件读取 |
+| 测试2（P0+批量+缓存+摘要） | 48 接口 / 6 实体 / 8 页面 | 失败（预算熔断） | 记录 1,987,166 / 69 次 | 仍重复读取 93KB 契约 21+ 次；`cache_read` 1,284,608（占输入 70.4%）；`write_files` 23 批 |
+| 测试3（最终版） | 19 接口 / 4 实体 / 6 页面 | **done（首轮通过）** | **641,693 / 30 次** | 260.6s；Backend 16 次、Frontend 12 次；`cache_read` 360,448（64.0%）、`cache_miss` 203,057；23 个 JUnit 测试通过、契约 diff 通过 |
+
+- 测试1/2 因模糊需求导致模型不断扩大范围（36 / 48 接口）而触发 2M 预算熔断，同时暴露出契约截断与模型重复读取问题；最终版固定功能范围（19 接口 / 4 实体 / 6 页面）验证优化效果。
+- 按单接口归一化：基线约 67.8k tokens/接口 → 测试3约 33.8k tokens/接口（约 -50.2%）；Backend 调用 27 → 16 次。
+- 全量测试：158 passed, 1 skipped；`ruff check repopilot tests` 通过。
+
+### 17.3 交付质量运行时验收（测试3项目）
+
+在确定性门禁之外，对测试3生成项目启动真实运行环境进行功能验收：
+
+- 环境：MySQL 8（Docker 容器 `repopilot-mysql`，独立数据库 `repopilot_acceptance`）、`laboratory-backend-1.0.0.jar`（8000）、Vue Vite dev server（5173）。
+- API 功能验收：**42/42 项通过**
+  - 鉴权：未登录访问受保护接口 401、错误密码 401、`admin/admin123` 登录返回 Bearer token、`/api/auth/me` 返回 admin；
+  - 实验室与设备：各创建 3 条数据、重复编码 400、缺必填字段 400、详情、编辑、分页；删除临时记录返回 204，删除后查询 404；
+  - 三种查询方式：按 `code` 精确查询、按 `name` 关键字搜索、按 `status + capacity_min / laboratory_id` 条件筛选，实验室/设备 CRUD 接口与 `/api/query/*` 查询中心接口均正确；
+  - 预约：创建 2 条、按实验室与状态筛选、`pending → approved` 编辑、详情、删除链路全部正确。
+- 浏览器界面验收：**8/8 项通过**
+  - 登录、首页统计与导航、实验室管理 3 行、设备管理 3 行、预约管理 2 行；
+  - 查询中心精确查询 `LAB-PHY-001` → 物理实验室、关键字 `化学` → 化学实验室、筛选 `active + capacity_min=25` → 物理实验室。
+- 结论：优化后的项目在编译/门禁之外，真实数据库启动、鉴权、CRUD、三种查询方式、分页、错误处理与前端联调均正常，未发现质量下降；验收后已停止后端、前端与 MySQL 容器。

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from repopilot.agents.context_builder import ContextBuilder, estimate_tokens
-from repopilot.budget import TokenTracker, extract_usage
+from repopilot.budget import TokenTracker, extract_usage_details
 from repopilot.events.logger import EventLogger
 
 
@@ -41,6 +42,9 @@ class BaseAgent:
             else:
                 content = getattr(message, "content", "")
                 parts.append(content if isinstance(content, str) else str(content))
+                tool_calls = getattr(message, "tool_calls", None)
+                if tool_calls:
+                    parts.append(json.dumps(tool_calls, ensure_ascii=False, default=str))
         return estimate_tokens("\n".join(parts))
 
     def _reserve_budget(self, messages: Any) -> int:
@@ -65,11 +69,15 @@ class BaseAgent:
         if message is None:
             self._release_budget(reserved)
             return
-        input_tokens, output_tokens = extract_usage(message)
+        details = extract_usage_details(message)
         self.tracker.record(
             self.name,
-            input_tokens,
-            output_tokens,
+            details.input_tokens,
+            details.output_tokens,
             duration_ms=duration_ms,
             reserved=reserved,
+            cache_read_tokens=details.cache_read_tokens,
+            cache_write_tokens=details.cache_write_tokens,
+            cache_miss_tokens=details.cache_miss_tokens,
+            cache_reported=details.cache_reported,
         )

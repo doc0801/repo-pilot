@@ -16,7 +16,7 @@
 - **能力受控**：Skills 分级注册，文件访问限定在工作区内，越界路径直接拒绝；Frontend/Backend 写入目录互相隔离。
 - **产物可校验**：每轮生成输出 manifest（路径/大小/SHA-256），门禁与恢复前校验契约哈希和产物哈希。
 - **结构化反馈**：门禁输出 `GateFeedback`（failure_code、影响文件、复现命令、日志路径），完整日志落盘 `logs/`。
-- **上下文受控**：统一 ContextBuilder 构建 messages，工具输出与文件读取有上限，重试不累积历史对话。
+- **上下文与 Token 优化**：统一 ContextBuilder 构建 messages；历史 `write_file`/`write_files` 参数压缩为路径/长度/哈希元数据；支持 `write_files` 批量写入（前置全量路径与权限校验）；Worker 使用完整契约摘要与架构摘要并阻止整文件重复读取；记录供应商返回的缓存命中 Token（`cache_read_tokens` / `cache_miss_tokens` / `cache_reported_calls`）。
 - **可度量与可追踪**：内置固定评测集与 `repopilot eval`，输出交付成功率、修复轮数与 Token 统计；Token 用量持久化，支持 `status` 状态查询与 `trace` 链路时间线/失败定位；Skill 调用记录权限级别与耗时审计事件。
 - **幂等与健壮性**：审批事件基于确定性 `approval_id` 去重；Manager/Architect 结构化输出解析失败自动重试；审批恢复前校验 run_id、契约哈希与 manifest 一致性。
 - **增量修订（Revision）**：对已交付项目执行 `repopilot revise <run_id> "修改需求"`；Manager 基于项目事实输出结构化 `RevisionPlan`（frontend / backend / both / architect），在隔离工作区 `workspaces/<run_id>--<revision_id>/` 内增量修改，双门禁回归通过后合并回原项目并写入 `revisions.json`；失败或拒绝不改动原项目。
@@ -175,6 +175,28 @@ Spring Boot 技术栈真实运行验证（模型 `deepseek-flash`，Docker 沙�
 
 说明：首轮门禁发现生成代码对非法 JWT 未返回 401 导致 1 个测试失败，Backend Agent 按结构化反馈修复后第 2 轮通过；本次运行共 34 次模型调用。
 
+### 上下文与 Token 优化实测（实验室管理系统，Spring Boot）
+
+同一模糊需求“做一个实验室管理系统，包含三种查询方式”在前两次运行中被模型扩展为 36 / 48 个接口并触发 2M 预算熔断；第三次固定功能范围（19 接口 / 4 实体 / 6 页面，需求文本与基线相同但范围更明确）后首轮通过。真实结果对比：
+
+| 运行 | 项目范围 | 结果 | Token / 调用 | 关键观察 |
+| --- | --- | --- | --- | --- |
+| 基线（优化前） | 25 接口 / 5 实体 / 6 页面 | done | 1,695,185 / 38 次（Backend 27） | 输入占 93.4%；无缓存统计 |
+| 测试1：仅 P0 历史压缩 | 36 接口 / 5 实体 / 10 页面 | 失败（预算熔断） | 记录 1,976,419 后熔断 / 74 次 | Backend 平均每次输入 51,275 → 29,951（-41.6%）；77KB 契约被截断导致模型整文件读取 59 次 |
+| 测试2：P0 + 批量写入 + 缓存 + 摘要 | 48 接口 / 6 实体 / 8 页面 | 失败（预算熔断） | 记录 1,987,166 后熔断 / 69 次 | 仍重复读取 93KB 契约 21+ 次；缓存读取 1,284,608（占输入 70.4%）；`write_files` 批量调用 23 次 |
+| 测试3：最终版（增加整文件读取守卫） | 19 接口 / 4 实体 / 6 页面 | **done（首轮通过）** | **641,693 / 30 次（Backend 16）** | 耗时 260.6s；23 个 JUnit 测试通过、契约 diff 通过、前端构建/接口覆盖通过；`cache_read=360,448`（64.0%）、`cache_miss=203,057` |
+
+说明：
+- 测试3为消除模糊需求导致的范围漂移固定了功能范围，因此总 Token 不能与基线直接绝对比较；按单接口归一化：基线约 67.8k tokens/接口 → 测试3约 33.8k tokens/接口（约 -50.2%）。
+- 测试3生成工作区：`workspaces/20261225-010525-做一个实验室管理系统-包含三种查询方式-功能范围-089ec2`（已 git 忽略）。
+- `cache_read_tokens` 是供应商返回的输入 Token 中的缓存命中子集，不减少原始输入 Token 计数，但通常可降低实际计费成本；预算熔断仍按原始 Token 计算。
+
+**测试 3 交付质量运行时验收**（MySQL 8 独立库 `repopilot_acceptance` + Spring Boot jar + Vue 前端）：
+
+- **API 功能验收 42/42 通过**：未登录/错误密码 401、`admin/admin123` 登录与 `/api/auth/me`、实验室与设备 CRUD、重复编码 400、缺必填字段 400、分页、预约 CRUD/筛选、删除 204 与删除后 404；实验室与设备的精确查询、关键字搜索、条件筛选及查询中心接口全部返回正确结果。
+- **浏览器界面验收 8/8 通过**：登录、首页、实验室管理（3 行）、设备管理（3 行）、预约管理（2 行）、查询中心三种查询方式（`LAB-PHY-001` 精确匹配、`化学` 关键字、`active + capacity_min=25` 筛选）。
+- 结论：Token 优化后的交付项目在确定性门禁与真实运行时均正常可用，未发现质量下降。
+
 ## 项目结构
 
 ```text
@@ -216,6 +238,7 @@ workspaces/           # 每次 run 的产物目录（已 git 忽略）
 - [x] 架构优化：协议统一、上下文与成本控制、trace/审计、审批幂等、subprocess 安全开关
 - [x] Revision 增量修订：结构化 RevisionPlan、隔离修订工作区、契约版本递增与重新审批、双门禁回归、验收后合并与 `revisions.json` 版本链
 - [x] Spring Boot 技术栈：ProjectConfig、Spring Boot + MyBatis-Plus 生成规范、Maven 离线沙箱、springdoc 契约导出与 Maven 门禁（默认仍为 FastAPI，不破坏旧流程）
+- [x] 上下文与 Token 优化：历史 `tool_calls` 压缩、`write_files` 批量写入、契约/架构摘要与整文件读取守卫、缓存命中统计；实验室管理系统真实对照单接口 Token 约下降 50%
 
 ## 限制
 

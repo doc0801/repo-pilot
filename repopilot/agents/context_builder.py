@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from typing import Any
@@ -19,7 +20,58 @@ from repopilot.schemas.revision import RevisionPlan
 MAX_TOOL_OUTPUT_CHARS = 14000
 MAX_CONTRACT_JSON_CHARS = 40000
 MAX_CONTEXT_TOKENS = 16000
+KEEP_RECENT_TOOL_STEPS = 3
 CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+OLD_TOOL_OUTPUT_MARKER = "[较早的工具输出已省略"
+OLD_WRITE_MARKER = "[历史文件内容已压缩"
+
+
+def _compact_write_args(args: dict[str, Any], *, label: str = "") -> dict[str, Any]:
+    """把历史 write_file 参数压缩为元数据，避免源码全文重复进入上下文。"""
+    content = args.get("content")
+    if not isinstance(content, str) or content.startswith(OLD_WRITE_MARKER):
+        return args
+    compact: dict[str, Any] = {
+        "path": args.get("path"),
+        "content_length": len(content),
+        "content_sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+        "content": (
+            f"{OLD_WRITE_MARKER}；{label or args.get('path')}，{len(content)} 字符；"
+            "需要时请用 read_file 重新读取]"
+        ),
+    }
+    return compact
+
+
+def _compact_write_files_args(args: dict[str, Any]) -> dict[str, Any]:
+    """把历史 write_files 批量参数压缩为每文件元数据。"""
+    files = args.get("files")
+    if not isinstance(files, list):
+        return args
+    compact_files = []
+    for item in files:
+        if not isinstance(item, dict):
+            compact_files.append(item)
+            continue
+        compact_files.append(_compact_write_args(item))
+    return {**args, "files": compact_files}
+
+
+def _compact_tool_call(call: dict[str, Any]) -> dict[str, Any]:
+    name = call.get("name")
+    args = call.get("args")
+    if not isinstance(args, dict):
+        return call
+    if name == "write_file":
+        new_args = _compact_write_args(args)
+    elif name == "write_files":
+        new_args = _compact_write_files_args(args)
+    else:
+        return call
+    if new_args is args:
+        return call
+    return {**call, "args": new_args}
 
 
 def estimate_tokens(text: str) -> int:
@@ -85,9 +137,47 @@ def _schema_type_text(schema: Any) -> str:
     return f"{raw_type}({fmt})" if fmt else str(raw_type)
 
 
+def _schema_constraints_text(schema: Any) -> str:
+    if not isinstance(schema, dict):
+        return ""
+    parts: list[str] = []
+    for key in (
+        "enum",
+        "default",
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "minLength",
+        "maxLength",
+        "pattern",
+        "minItems",
+        "maxItems",
+    ):
+        if key in schema and schema[key] is not None:
+            value = json.dumps(schema[key], ensure_ascii=False, separators=(",", ":"))
+            parts.append(f"{key}={value}")
+    if schema.get("nullable"):
+        parts.append("nullable")
+    return f"({';'.join(parts)})" if parts else ""
+
+
+def _content_schema(content: Any) -> Any:
+    if not isinstance(content, dict):
+        return None
+    for media_type in ("application/json", "*/*"):
+        entry = content.get(media_type)
+        if isinstance(entry, dict) and entry.get("schema"):
+            return entry["schema"]
+    for entry in content.values():
+        if isinstance(entry, dict) and entry.get("schema"):
+            return entry["schema"]
+    return None
+
+
 def contract_digest(contract: dict[str, Any], contract_path: str = "contract/openapi.json") -> str:
-    """紧凑契约摘要：保留全部 Schema 字段与接口信息，替代完整 OpenAPI JSON。"""
-    lines = [f"OpenAPI {contract.get('openapi', '')} 契约摘要（完整契约见 {contract_path}，可用 read_file 分段读取）"]
+    """紧凑契约摘要：完整保留全部 Schema 字段、约束、状态码与接口信息。"""
+    lines = [f"OpenAPI {contract.get('openapi', '')} 契约摘要（摘要已含生成所需全部字段与接口；仅门禁明确指出缺失时才分段读取 {contract_path}）"]
     schemas = (contract.get("components") or {}).get("schemas") or {}
     if schemas:
         lines.append("Schemas:")
@@ -95,7 +185,8 @@ def contract_digest(contract: dict[str, Any], contract_path: str = "contract/ope
             props = (schema or {}).get("properties") or {}
             required = set((schema or {}).get("required") or [])
             fields = [
-                f"{field}:{_schema_type_text(ps)}{'' if field in required else '?'}"
+                f"{field}:{_schema_type_text(ps)}{_schema_constraints_text(ps)}"
+                f"{'' if field in required else '?'}"
                 for field, ps in props.items()
             ]
             lines.append(f"- {name}: {', '.join(fields)}")
@@ -108,28 +199,26 @@ def contract_digest(contract: dict[str, Any], contract_path: str = "contract/ope
             for param in op.get("parameters") or []:
                 p_schema = param.get("schema") or {}
                 suffix = "" if param.get("required") else "?"
-                params.append(f"{param.get('name')}:{_schema_type_text(p_schema)}{suffix}")
-            body_schema = (
-                (op.get("requestBody") or {})
-                .get("content", {})
-                .get("application/json", {})
-                .get("schema")
-            )
+                location = param.get("in")
+                prefix = f"{location}/" if location else ""
+                params.append(
+                    f"{prefix}{param.get('name')}:{_schema_type_text(p_schema)}"
+                    f"{_schema_constraints_text(p_schema)}{suffix}"
+                )
+            body_schema = _content_schema((op.get("requestBody") or {}).get("content"))
             responses = op.get("responses") or {}
-            first_code = next(iter(responses), None)
-            resp_schema = None
-            if first_code is not None:
-                resp_schema = (
-                    (responses[first_code] or {})
-                    .get("content", {})
-                    .get("application/json", {})
-                    .get("schema")
+            response_parts = []
+            for code, response in responses.items():
+                resp_schema = _content_schema((response or {}).get("content"))
+                response_parts.append(
+                    f"{code}:{_schema_type_text(resp_schema) if resp_schema else '-'}"
                 )
             lines.append(
                 f"- {method.upper()} {path} auth={'yes' if op.get('security') else 'no'} "
                 f"params=[{', '.join(params)}] "
-                f"req={_schema_type_text(body_schema) if body_schema else '-'} "
-                f"resp={_schema_type_text(resp_schema) if resp_schema else '-'}"
+                f"req={_schema_type_text(body_schema) if body_schema else '-'}"
+                f"{_schema_constraints_text(body_schema) if body_schema else ''} "
+                f"responses=[{', '.join(response_parts)}]"
             )
     return "\n".join(lines)
 
@@ -172,22 +261,59 @@ class ContextBuilder:
             hint="完整内容可在 workspace 中分段读取",
         )
 
-    def trim_tool_history(self, messages: list, *, keep_recent: int = 8) -> list:
-        """把较早的 ToolMessage 内容替换为短占位，避免工具历史线性膨胀。"""
-        if len(messages) <= 2 + keep_recent:
+    def trim_tool_history(
+        self,
+        messages: list,
+        *,
+        keep_recent: int = 8,
+        keep_recent_steps: int = KEEP_RECENT_TOOL_STEPS,
+    ) -> list:
+        """压缩较早的工具输出与写入参数，避免完整源码在历史中重复进入上下文。
+
+        - 优先按最近 keep_recent_steps 个 Assistant 工具调用轮次保留完整交互；
+        - 没有 Assistant tool_calls 时保持旧行为，按 keep_recent 条消息裁剪；
+        - 保留 tool_call_id 与消息顺序，确保 OpenAI/LangChain 工具调用配对合法；
+        - 历史 write_file / write_files 的 content 只保留路径、长度和 sha256。
+        """
+        if len(messages) <= 2:
             return list(messages)
-        cutoff = len(messages) - keep_recent
+        ai_indices = [
+            index
+            for index, message in enumerate(messages)
+            if index >= 2
+            and getattr(message, "type", None) == "ai"
+            and (getattr(message, "tool_calls", None) or [])
+        ]
+        if ai_indices:
+            if len(ai_indices) <= keep_recent_steps:
+                cutoff = 2
+            else:
+                cutoff = ai_indices[-keep_recent_steps]
+        else:
+            cutoff = max(2, len(messages) - keep_recent)
+
         result = []
         for index, message in enumerate(messages):
-            if 2 <= index < cutoff and getattr(message, "type", None) == "tool":
+            if index < 2 or index >= cutoff:
+                result.append(message)
+                continue
+            message_type = getattr(message, "type", None)
+            if message_type == "tool":
                 content = message.content if isinstance(message.content, str) else str(message.content)
-                if not content.startswith("[较早的工具输出已省略"):
+                if not content.startswith(OLD_TOOL_OUTPUT_MARKER):
                     result.append(
                         ToolMessage(
-                            content=f"[较早的工具输出已省略，原长度 {len(content)} 字符]",
+                            content=f"{OLD_TOOL_OUTPUT_MARKER}，原长度 {len(content)} 字符]",
                             tool_call_id=message.tool_call_id,
                         )
                     )
+                    continue
+                result.append(message)
+                continue
+            if message_type == "ai" and (getattr(message, "tool_calls", None) or []):
+                new_calls = [_compact_tool_call(call) for call in message.tool_calls]
+                if any(new is not old for new, old in zip(new_calls, message.tool_calls)):
+                    result.append(message.model_copy(update={"tool_calls": new_calls}))
                     continue
             result.append(message)
         return result
@@ -363,8 +489,10 @@ class ContextBuilder:
         if feedback_text:
             header_parts.append(feedback_text)
         header_parts.append(
-            "提示：下方已提供完整契约与架构，请直接基于其开发，"
-            "不要重复读取 contract/openapi.json 或 architecture.json。"
+            "提示：下方契约摘要已完整列出全部 Schema 字段、必填项、约束、接口路径、HTTP 方法、"
+            "状态码与鉴权要求，架构摘要包含实体与页面；请直接基于摘要开发，"
+            "不要整文件读取，也不要重复读取 contract/openapi.json 与 contract/architecture.json。"
+            "仅当门禁反馈明确指出摘要缺少某项信息时，才用 read_file 指定 start_line/end_line 分段读取。"
         )
         header_text = "\n\n".join(header_parts)
 
@@ -372,31 +500,22 @@ class ContextBuilder:
             0,
             self.max_context_tokens - estimate_tokens(system_prompt) - estimate_tokens(header_text),
         )
-        full_contract = self._dump_contract(contract, contract_path)
-        if estimate_tokens(full_contract) <= remaining:
-            contract_text = full_contract
-        else:
-            digest = contract_digest(contract, contract_path)
-            contract_text = _fit_text(
-                digest, remaining, hint=f"完整契约见 {contract_path}"
-            )
+        contract_text = _fit_text(
+            contract_digest(contract, contract_path),
+            remaining,
+            hint=f"完整契约见 {contract_path}",
+        )
         remaining = max(0, remaining - estimate_tokens(contract_text))
-
-        full_arch = json.dumps(architecture.model_dump(), ensure_ascii=False, indent=2)
-        if estimate_tokens(full_arch) <= remaining:
-            arch_text = full_arch
-        else:
-            digest_arch = architecture_digest(architecture)
-            arch_text = _fit_text(
-                digest_arch,
-                remaining,
-                hint="完整架构见 contract/architecture.json",
-            )
+        arch_text = _fit_text(
+            architecture_digest(architecture),
+            remaining,
+            hint="完整架构见 contract/architecture.json",
+        )
 
         parts = [
             *header_parts,
-            "OpenAPI 契约：\n" + contract_text,
-            "架构设计：\n" + arch_text,
+            "OpenAPI 契约摘要：\n" + contract_text,
+            "架构摘要：\n" + arch_text,
         ]
         return [
             SystemMessage(content=system_prompt),
